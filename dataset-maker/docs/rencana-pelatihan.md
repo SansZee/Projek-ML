@@ -1,5 +1,7 @@
 # Rancangan Pelatihan Model Klasifikasi Emosi Multimodal (RTX 5060 8 GB VRAM)
 
+> **Dokumen lama / sudah tidak berlaku sebagai rencana utama.** Rencana penelitian yang baru dan disepakati untuk dibahas ada di [`rencana-training-mer.md`](rencana-training-mer.md). Dokumen ini dipertahankan sebagai arsip referensi; jangan gunakan angka, split, atau asumsi di bawah sebagai protokol eksperimen baru.
+
 Dokumen ini disusun sebagai acuan eksperimen pelatihan model (**Tahap 12–13**) dan landasan penulisan **BAB III (Metodologi Penelitian)** serta **BAB IV (Hasil dan Pembahasan)**, menyesuaikan kondisi perangkat keras pusat training (**NVIDIA GeForce RTX 5060 Laptop GPU, 8 GB VRAM, PyTorch `2.14.1+cu130` dengan dukungan native `bfloat16`**), spesifikasi `dataset-maker/config.yaml`, proposal revisi, dan rubrik penilaian mata kuliah (*Project Machine Learning.pptx*).
 
 ---
