@@ -1,1 +1,0 @@
-The packet has tickets in it, and your badge number.

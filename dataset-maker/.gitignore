@@ -1,12 +1,14 @@
 # ── hasil pipeline: data, media, klip ─────────────────────────────
 # Folder di-ignore utuh. Skrip membuatnya sendiri lewat
 # mkdir(parents=True, exist_ok=True), jadi clone baru tidak butuh penanda.
+_arsip-dataset-final/
 data/
 media/
 artifacts/
 clips/
 kiriman/
 renders/
+dataset-final/
 
 # ── video, audio, subtitle, gambar ────────────────────────────────
 *.mp4
