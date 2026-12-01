@@ -182,12 +182,10 @@ labels:
   confidence_max: 5
 
 # -----------------------------------------------------------------------------
-# Tahap 8 — Seleksi berkuota (08_select.py)
+# Tahap 8 — Seleksi label (09_select.py)
+# Semua label layak dipakai; tidak ada kuota per kelas maupun batas per film.
 # -----------------------------------------------------------------------------
 selection:
-  target_total: 3000
-  per_class: 600
-  max_film_share_per_class: 0.15   # maksimal 15% satu kelas dari satu film
   min_label_conf: 3
 
 # -----------------------------------------------------------------------------

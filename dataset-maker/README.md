@@ -64,7 +64,7 @@ mencabut `face` dan `asr`. Sebut semuanya dalam satu perintah.
 | 7 | `06_qc.py` | `merged` → `pool.csv`, rencana adegan | **selesai** |
 | 8 | `07_annotate.py` | `pool` → `assignments.csv` + `labels_<nama>.csv` | **selesai** |
 | 9 | `08_agree.py` | labels → `labels_final.csv` + kappa + adjudikasi | **selesai** |
-| 10 | `09_select.py` | `labels_final` → `selected.csv` (600/kelas) | **selesai** |
+| 10 | `09_select.py` | `labels_final` → `selected.csv` (semua label layak) | **selesai** |
 | 11 | `10_cut.py` | `selected` → `clips/`, `audio/`, `faces/` | **selesai** |
 | 12 | `11_split.py` | `selected` → split A/B/C | **selesai** |
 | 13 | `12_audit.py` | labels vs prediksi → `disagreement.csv` | **selesai** |

@@ -17,11 +17,11 @@ buruk; tahap 06 memutuskan apa yang benar-benar dilabeli, dan wajah 50% frame
 masih cukup untuk dinilai manusia.
 
 Selain itu skrip menyusun rencana adegan: pelabelan berjalan per adegan utuh,
-jadi yang dibatasi adalah adegan, bukan ujaran lepas. Batas per film diturunkan
-dari ``selection`` (450 ujaran untuk 600/kelas dan 15% per film), dan film
-horor/thriller mendapat 1,5× karena di situ kelas takut dan marah paling
-banyak. Semua ujaran yang lolos tetap ditulis ke ``pool.csv`` walau adeganya
-tidak terpilih, supaya rencana bisa diubah tanpa mengulang penggabungan.
+jadi yang dibatasi adalah adegan, bukan ujaran lepas. Secara bawaan semua
+adegan yang punya ujaran lolos QC masuk rencana; ``--cap N`` bisa dipakai
+manual kalau perlu membatasi. Semua ujaran yang lolos tetap ditulis ke
+``pool.csv`` walau adeganya tidak terpilih, supaya rencana bisa diubah tanpa
+mengulang penggabungan.
 
 Keluaran:
 
@@ -33,8 +33,7 @@ Keluaran:
 Contoh:
 
   uv run python scripts/06_qc.py
-  uv run python scripts/06_qc.py --cap 300
-  uv run python scripts/06_qc.py --no-cap            # rencanakan semua adegan
+  uv run python scripts/06_qc.py --cap 300         # batasi manual per film
   uv run python scripts/06_qc.py --merged-dir data/uji/merged
 """
 
@@ -66,32 +65,10 @@ def settings_from(cfg: Config) -> qc.QcSettings:
     )
 
 
-def caps_from(
-    cfg: Config,
-    films: pd.DataFrame,
-    *,
-    override: int | None,
-    rare_multiplier: float,
-    no_cap: bool,
-) -> dict[str, int] | None:
-    if no_cap:
+def caps_from(films: pd.DataFrame, *, override: int | None) -> dict[str, int] | None:
+    if override is None:
         return None
-    per_class = int(cfg.get("selection.per_class"))
-    max_share = float(cfg.get("selection.max_film_share_per_class"))
-    n_classes = len(cfg.classes())
-    caps: dict[str, int] = {}
-    for film in films.itertuples():
-        if override is not None:
-            caps[str(film.film_id)] = int(override)
-        else:
-            caps[str(film.film_id)] = qc.film_cap(
-                per_class=per_class,
-                max_share=max_share,
-                n_classes=n_classes,
-                genre=getattr(film, "genre", ""),
-                rare_multiplier=rare_multiplier,
-            )
-    return caps
+    return {str(film.film_id): int(override) for film in films.itertuples()}
 
 
 def merged_config(merged_dir: Path) -> str | None:
@@ -112,7 +89,6 @@ def render_report(
     caps: dict[str, int] | None,
     settings: qc.QcSettings,
     stale_config: str | None,
-    rare_films: list[str],
 ) -> str:
     summary = qc.cap_summary(pool, caps)
     reasons = qc.reason_counts(pool)
@@ -200,12 +176,6 @@ def render_report(
                 )
                 + "."
             )
-        if rare_films:
-            lines.append(
-                "- Batas lebih longgar untuk film genre langka: "
-                + ", ".join(rare_films)
-                + "."
-            )
     lines.append(
         "- `label_plan` = lolos QC **dan** adeganya terpilih. Adegan tetap "
         "diputar utuh di aplikasi pelabelan, tetapi ujaran yang gagal QC tidak "
@@ -264,14 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--cap", type=int, default=None, metavar="N",
-        help="batas ujaran per film untuk semua film (mengalahkan hitungan config)",
-    )
-    parser.add_argument(
-        "--rare-multiplier", type=float, default=1.5, metavar="X",
-        help="pengali batas untuk film horor/thriller (default 1.5)",
-    )
-    parser.add_argument(
-        "--no-cap", action="store_true", help="rencanakan semua adegan, tanpa batas"
+        help="batas manual ujaran per film (bawaan: tanpa batas)",
     )
     args = parser.parse_args(argv)
 
@@ -307,13 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = settings_from(cfg)
     pool = qc.evaluate(accepted_films, utterances, faces, settings)
 
-    caps = caps_from(
-        cfg,
-        accepted_films,
-        override=args.cap,
-        rare_multiplier=args.rare_multiplier,
-        no_cap=args.no_cap,
-    )
+    caps = caps_from(accepted_films, override=args.cap)
     plan = qc.plan_scenes(pool, scenes, caps)
     pool = qc.apply_plan(pool, plan)
 
@@ -323,15 +280,6 @@ def main(argv: list[str] | None = None) -> int:
 
     stale = merged_config(merged_dir)
     stale = stale if stale and stale != cfg.sha256 else None
-    rare_films = (
-        []
-        if args.no_cap
-        else [
-            str(film.film_id)
-            for film in accepted_films.itertuples()
-            if qc.is_rare_genre(getattr(film, "genre", ""))
-        ]
-    )
     report = render_report(
         cfg=cfg,
         pool=pool,
@@ -339,7 +287,6 @@ def main(argv: list[str] | None = None) -> int:
         caps=caps,
         settings=settings,
         stale_config=stale,
-        rare_films=rare_films,
     )
     (out_dir / REPORT).write_text(report, encoding="utf-8")
 
@@ -355,7 +302,6 @@ def main(argv: list[str] | None = None) -> int:
             "min_words": settings.min_words,
         },
         "caps": caps,
-        "rare_multiplier": args.rare_multiplier,
         "n_utterances": int(len(pool)),
         "n_qc_pass": int(pool["qc_pass"].sum()),
         "n_label_plan": int(pool["label_plan"].sum()),

@@ -20,7 +20,7 @@ Status tahap per tulisan ini:
 | `06_qc.py` | **tersedia** | kolam kandidat `pool.csv` + rencana adegan |
 | `07_annotate.py` | **tersedia** | penugasan, preview, aplikasi pelabelan |
 | `08_agree.py` | **tersedia** | kappa + adjudikasi |
-| `09_select.py` | **tersedia** | seleksi 600/kelas |
+| `09_select.py` | **tersedia** | seleksi semua label layak |
 | `10_cut.py` | **tersedia** | potong klip, audio, wajah |
 | `11_split.py` | **tersedia** | split A/B/C |
 | `12_audit.py` + `13_stats.py` | **tersedia** | audit prediksi dan dataset card |
@@ -591,11 +591,9 @@ yang benar-benar dilabeli, dan wajah di separuh frame masih cukup untuk dinilai
 manusia.
 
 **Rencana adegan.** Pelabelan berjalan per adegan utuh, bukan per klip lepas,
-jadi yang dibatasi adalah adegan yang diambil. Batasnya diturunkan dari
-`selection`: satu film tidak boleh menyumbang lebih dari 15% tiap kelas, jadi
-`600 × 0,15 × 5 = 450` ujaran per film. Film horor/thriller mendapat 1,5×
-(675), karena di situ kelas takut dan marah paling banyak; tanpa kelonggaran
-itu kuota dua kelas tersebut tidak akan terpenuhi.
+jadi yang dibatasi adalah adegan yang diambil. Secara bawaan semua adegan yang
+punya ujaran lolos QC masuk rencana; `--cap N` bisa dipakai manual kalau perlu
+membatasi jumlah ujaran per film.
 
 Adegan dipilih dengan langkah tetap sepanjang film, supaya tidak menumpuk di
 babak pertama. Satu adegan bisa melewati batas sedikit: memotong adegan di
@@ -734,7 +732,7 @@ Menulis `data/assignments.csv` dengan tiga jenis tugas:
 
 | Peran | Isi | Tujuan |
 |---|---|---|
-| `milik` | blok utama: adegan terpilih, bisa film sendiri atau film orang lain | mengisi kuota |
+| `milik` | blok utama: adegan terpilih, bisa film sendiri atau film orang lain | menambah data |
 | `gold` | dua adegan yang dinilai **semua** orang | kappa global |
 | `silang` | 150 ujaran milik orang lain | kappa antarpasangan |
 
@@ -995,7 +993,7 @@ Setelah adjudikasi selesai, empat langkah terakhir tidak memerlukan media di
 laptop koordinator.
 
 ```bash
-uv run python scripts/09_select.py    # 600 per kelas, terpusat
+uv run python scripts/09_select.py    # pakai semua label layak, terpusat
 uv run python scripts/10_cut.py       # potong klip di laptop pemilik film
 uv run python scripts/10b_klip.py     # bungkus di laptop anggota, gabung di koordinator
 uv run python scripts/11_split.py     # split A/B/C, terpusat
@@ -1003,29 +1001,25 @@ uv run python scripts/12_audit.py --predictions <prediksi.csv>
 uv run python scripts/13_stats.py     # dataset card
 ```
 
-### 8.1 `09_select.py` — seleksi berkuota
+### 8.1 `09_select.py` — seleksi label
 
 ```bash
 uv run python scripts/09_select.py
 ```
 
-Membaca `labels_final.csv` + `pool.csv` dan memilih:
+Membaca `labels_final.csv` + `pool.csv` dan memakai:
 
 - hanya label kelas (bukan `ambigu` / `tidak_layak`);
-- `confidence ≥ selection.min_label_conf` (3);
-- maksimal 15% tiap kelas dari satu film — **90 ujaran per film per kelas**;
-- bergiliran antar film, di dalam film keyakinan tertinggi lalu klip lebih
-  panjang, supaya sebarannya merata dan hasilnya deterministik.
+- `confidence ≥ selection.min_label_conf` (3).
 
-Konsekuensi batas 15%: 600 per kelas baru tercapai dengan sekitar tujuh film
-per kelas. Dengan tiga film, plafonnya 270 per kelas, dan skrip menuliskan
-kekurangannya per kelas — bukan menurunkan batas diam-diam.
+Tidak ada kuota per kelas dan tidak ada batas per film: semua label yang layak
+dipakai, sehingga jumlah tiap kelas mengikuti data yang tersedia. Urutannya
+deterministik (kelas, film, lalu ujaran).
 
 Keluaran: `data/selected.csv`, `data/selection_report.md`,
 `data/selection_meta.json`.
 
-Opsi untuk eksperimen kecil: `--per-class 20`, `--max-share 1.0`,
-`--min-conf 1`.
+Opsi: `--min-conf 1` kalau ingin ikut memakai label berkeyakinan rendah.
 
 ### 8.2 `10_cut.py` — potong media
 
@@ -1221,7 +1215,6 @@ menggabungkan berdasarkan kolom `annotator`.
 | `Kappa` bertuliskan `butir kurang` | irisan dua penilai < 10 ujaran | tambah gold set atau cek tukar silang tahap 07 |
 | `keputusan … bukan label sah` | typo di kolom `decision` | isi kelas, `ambigu`, atau `tidak_layak` |
 | `labels_final.csv` kosong | semua ujaran masih `perlu_adjudikasi` | isi `adjudication.csv`, jalankan ulang |
-| Seleksi berhenti di 270/kelas | batas 15% per film, film masih tiga | tambah film; jangan turunkan batas |
 | `10_cut.py` melaporkan `film_tidak_ada` | film itu bukan milik laptop ini | kirim `selected.csv` ke pemiliknya |
 | Split C masih bocor | `actor_label` kosong | isi `data/actors.csv`, jalankan ulang |
 | `No module named 'cv2'` setelah memasang streamlit | `uv sync --extra label` mencabut extra lain | sync dengan `--extra asr --extra face --extra label` |
@@ -1276,7 +1269,7 @@ bisa muncul kembali.
 - [ ] 150 ujaran tukar silang sudah dilabeli
 - [ ] `labels_<nama>.csv` diserahkan ke koordinator (label tidak ikut zip)
 - [ ] `08_agree.py` dijalankan; tidak ada `perlu_adjudikasi` tersisa
-- [ ] `09_select.py` dijalankan; kekurangan kuota dijelaskan di laporan
+- [ ] `09_select.py` dijalankan; laporan seleksi diperiksa
 - [ ] `10_cut.py` selesai; `clips.csv` tanpa status `gagal`
 - [ ] `11_split.py` dijalankan; kebocoran film/aktor sesuai varian
 - [ ] `12_audit.py` dijalankan setelah repo model menghasilkan prediksi

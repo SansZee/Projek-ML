@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pandas as pd
-import pytest
 
 from emosi import qc
 
@@ -104,30 +103,6 @@ def test_missing_face_row_is_its_own_reason():
     pool = qc.evaluate(*tables(with_faces=False), SETTINGS)
     assert all("tanpa_wajah" in reason for reason in pool["qc_reason"])
     assert not pool["qc_pass"].any()
-
-
-@pytest.mark.parametrize(
-    "genre,multiplier,expected",
-    [
-        ("romansa", 1.5, 450),
-        ("horor", 1.5, 675),
-        ("Horror", 1.5, 675),
-        ("thriller psikologis", 1.5, 675),
-        ("horor", 2.0, 900),
-        ("romansa", 2.0, 450),
-    ],
-)
-def test_film_cap_follows_selection_and_genre(genre, multiplier, expected):
-    assert (
-        qc.film_cap(
-            per_class=600,
-            max_share=0.15,
-            n_classes=5,
-            genre=genre,
-            rare_multiplier=multiplier,
-        )
-        == expected
-    )
 
 
 def test_choose_scenes_takes_everything_under_cap():

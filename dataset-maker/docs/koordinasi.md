@@ -10,10 +10,10 @@ Empat orang, masing-masing memegang sebagian film, digabung di akhir.
 | `05` merge + `06` QC | koordinator, sekali | katalog gabungan dan rencana adegan harus satu versi |
 | `07` pelabelan | per orang + **150 ujaran tukar silang** | tanpa overlap, kappa tidak bisa dihitung |
 | `08` kappa + adjudikasi | terpusat | kappa lintas anotator harus satu hitungan |
-| `09` seleksi 600/kelas | terpusat, sekali saja | kalau per orang, semua orang menyerobot kelas yang sama |
+| `09` seleksi label | terpusat, sekali saja | kalau per orang, isi dataset bisa berbeda-beda |
 | `10` potong klip | per orang, setelah daftar seleksi dibagi | berkas film tetap di laptop masing-masing |
 | `11` split A/B/C | terpusat | butuh `actors.csv` dari semua film |
-| `12` audit + `13` statistik | terpusat | butuh seluruh 3000 klip terkumpul |
+| `12` audit + `13` statistik | terpusat | butuh seluruh klip terkumpul |
 
 ## Aturan `film_id`
 
@@ -77,7 +77,7 @@ dikumpulkan sesuai kebutuhan eksperimen.
 
 1. **Config berbeda** → dataset tidak bisa digabung. Cek hash.
 2. **`film_id` bertabrakan** → baris dari empat laptop tercampur tanpa jejak.
-3. **Seleksi dilakukan per orang** → kuota kelas habis di film yang sama.
+3. **Seleksi dilakukan per orang** → isi dataset bisa berbeda-beda.
 4. **Label berubah setelah eksperimen dimulai** → semua hasil harus diulang.
 5. **Tukar silang ditunda** → kappa tidak ada, bab evaluasi kehilangan satu bagian.
 

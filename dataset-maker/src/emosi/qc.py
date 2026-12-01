@@ -19,13 +19,8 @@ Yang masuk rencana label adalah ujaran yang lolos QC di dalam adegan terpilih.
 Adegannya tetap diputar utuh, jadi konteks tidak hilang, tetapi ujaran yang
 gagal QC tidak perlu diklik karena tidak akan pernah lolos seleksi.
 
-Batas per film diturunkan dari config yang sudah ada, tanpa kunci baru: satu
-film tidak boleh menyumbang lebih dari ``selection.max_film_share_per_class``
-bagian tiap kelas, jadi jumlah ujaran yang masuk akal dilabeli dari satu film
-adalah ``per_class × max_share × jumlah_kelas`` — 450 untuk 600/0,15/5. Film
-yang genrenya memuat kelas langka (horor, thriller) mendapat batas lebih
-longgar, karena di situlah takut dan marah paling banyak muncul. Tanpa
-kelonggaran itu, kuota dua kelas tersebut tidak akan pernah terpenuhi.
+Secara bawaan semua adegan yang punya ujaran lolos QC masuk rencana; batas
+per film hanya dipakai kalau diberikan manual lewat ``06_qc.py --cap``.
 """
 
 from __future__ import annotations
@@ -109,27 +104,6 @@ class QcSettings:
 def is_rare_genre(genre: object) -> bool:
     text = str(genre or "").lower()
     return any(token in text for token in RARE_GENRES)
-
-
-def film_cap(
-    *,
-    per_class: int,
-    max_share: float,
-    n_classes: int,
-    genre: object = "",
-    rare_multiplier: float = 1.5,
-) -> int:
-    """Batas jumlah ujaran yang dilabeli dari satu film.
-
-    ``per_class × max_share × n_classes`` adalah jumlah ujaran terbanyak yang
-    masih bisa dipakai film itu kalau labelnya tersebar rata. Film genre langka
-    dikalikan ``rare_multiplier`` karena kelas yang dicari justru minoritas di
-    sana; kalau batasnya sama, kuota takut/marah tidak akan tercapai.
-    """
-    base = math.ceil(float(per_class) * float(max_share) * int(n_classes))
-    if is_rare_genre(genre):
-        base = math.ceil(base * float(rare_multiplier))
-    return int(base)
 
 
 def _number(value: object, default: float = 0.0) -> float:
