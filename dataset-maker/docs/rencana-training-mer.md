@@ -3,8 +3,8 @@
 ## Steps
 
 - [ ] Bekukan dataset, label protocol, dan kontrak eksperimen.
-- [ ] Bangun manifest training, preprocessing, dan pembagian film-level.
-- [ ] Validasi loader dan jalankan smoke test tanpa training penuh.
+- [x] Bangun manifest training, preprocessing, dan pembagian film-level.
+- [x] Validasi loader dan jalankan smoke test tanpa training penuh.
 - [ ] Latih baseline unimodal dan tetapkan kandidat backbone.
 - [ ] Latih serta bandingkan empat strategi fusion dengan protokol yang sama.
 - [ ] Jalankan ablation dan fine-tuning selektif tanpa kebocoran fold.
@@ -16,9 +16,22 @@
 - `video/`, `audio/`, `faces/`, dan `text/` masing-masing memiliki 4.488 file. Metadata dataset juga sudah mencakup 4.488 baris.
 - Video adalah klip full-frame 720p; `faces/` berisi crop wajah dominan 224×224 @ 5 fps yang dibuat memakai pipeline wajah proyek. Audio WAV 16 kHz mono; teks berbahasa Inggris.
 - Distribusi label: netral 1.505, senang 869, takut 598, marah 563, sedih 481, terkejut 396, jijik 76.
+- Audit 4.488 WAV: median 3,29 s, p90 5,44 s, p99 8,72 s, maksimum 10,001 s; jangan pad semua klip menjadi 10 s. Gunakan padding dinamis per batch dan mask.
+- Semua path video/audio/teks yang diperiksa ada dan teks kosong 0; 217 teks berisi kurang dari 3 kata. Jangan buang otomatis; cek sebagai subgroup saat analisis.
+- `jijik` tersebar di 16 film, tetapi beberapa film hanya menyumbang 1 sampel. Komposisi fold wajib diperiksa sebelum dikunci.
+- Metadata aktor belum lengkap: 27/260 baris `actor_label` terisi, 364 klip tanpa `actor_key`, dan ada aktor yang diketahui muncul di dua film. Film-level split tidak menjamin actor-independent evaluation.
 - Label hasil anotasi manusia, tetapi mayoritas berstatus tunggal (satu anotator). Reliabilitas label perlu diperlakukan sebagai keterbatasan, bukan dianggap sempurna.
 - Hasil dan asumsi training lama tidak menjadi dasar klaim. Kode lama tidak dihapus; eksperimen baru dibuat terpisah dan bersih.
 - Media tidak masuk Git karena aturan ignore; bagikan/sinkronkan media melalui penyimpanan dataset, bukan mengandalkan `git pull`.
+
+## Status kesiapan data (1 Desember 2026)
+
+- `training/data_pipeline.py` membangun manifest, peta label 6/7 kelas, dan fold assignment film-level.
+- `training/prepared/manifest.csv` berisi 4.488 klip; `folds.csv` memakai satu outer 5-fold assignment (`split_seed=42`) dengan inner validation per outer fold. Semua film dijaga utuh dan setiap train/validation/test memiliki enam kelas utama.
+- Smoke test membaca teks, WAV dan crop wajah dari satu sampel per kelas; semua 7 kelas lolos. Audio dibaca sepanjang aslinya, wajah diambil sampai 16 frame, dan collator melakukan dynamic padding + mask.
+- Teks tetap berupa string sampai tokenizer dipilih; `tokenize_text_batch` menerima tokenizer model yang nanti disepakati.
+- Output di `training/prepared/` di-ignore Git dan dibuat ulang dengan `uv run --project dataset-maker --extra stats python -m training.data_pipeline`.
+- Ini baru kesiapan input; model belum dilatih. Collator menghasilkan NumPy batch yang dikonversi ke tensor oleh training loop.
 
 ## 1. Bekukan dataset dan protokol
 
@@ -44,25 +57,26 @@
    - teks tidak kosong;
    - jumlah dan label sesuai dataset yang dibekukan;
    - panjang audio/video sesuai metadata dalam toleransi yang ditentukan.
-4. Gunakan **5-fold group CV berdasarkan `film_id`**, diulang untuk seed 42, 123, dan 2026.
-5. Outer fold menjadi test; film test tidak digunakan untuk tuning, early stopping, kalibrasi, atau pemilihan model.
-6. Di dalam film-film outer-train, buat validation group-level untuk early stopping dan tuning terbatas. Terapkan aturan yang sama pada semua metode.
-7. Simpan assignment fold satu kali dan pakai fold yang sama untuk seluruh baseline, fusion, dan ablation.
-8. Periksa distribusi kelas dan jumlah film per fold. Stratifikasi tidak menjamin semua kelas tersebar rata ketika grup hanya 22 film; laporkan fold yang langka/tidak seimbang.
-9. Jangan jadikan actor split sebagai klaim utama: metadata aktor belum lengkap dan face crop tidak mengidentifikasi pembicara secara pasti.
+   - jika syarat gagal, hentikan validasi dan laporkan ID yang bermasalah; jangan membuang atau mengisi sampel diam-diam. Modality dropout adalah eksperimen augmentasi terpisah, bukan pengganti data yang hilang.
+4. Buat satu **outer 5-fold assignment berkelompok berdasarkan `film_id`**, stratifikasi dengan komposisi enam kelas utama, gunakan `split_seed` tetap (usulan 42), lalu simpan dan kunci assignment sebelum training. Tiga seed training bukan seed pembagian fold.
+5. Untuk setiap outer fold, jalankan training dengan `model_seed` 42, 123, dan 2026. Semua model memakai film train/validation/test yang sama.
+6. Outer fold menjadi test; film test tidak boleh dipakai untuk tuning, early stopping, kalibrasi, atau pemilihan model. Di dalam outer-train tentukan inner validation group-level secara terpisah dan simpan assignment-nya.
+7. Pakai `StratifiedGroupKFold` atau pembagian group-stratified tervalidasi. Periksa nol kebocoran film, ukuran fold, dan dukungan setiap kelas; jangan pilih assignment berdasarkan performa model.
+8. Kunci semua outer/inner assignment sekali dan pakai untuk baseline, fusion, serta ablation. Install `scikit-learn` di environment training bila diperlukan; paket ini belum tersedia di environment audit `dataset-maker`.
+9. Film-level split adalah klaim utama; aktor yang sama masih mungkin muncul di lintas film karena label aktor tidak lengkap. Audit nama aktor utama yang tersedia dan nyatakan risiko ini; jangan klaim actor-independent evaluation.
 
 ## 3. Preprocessing dan loader
 
 ### Visual
 
 - Pakai `faces/<clip_id>.mp4` hasil pipeline deteksi/crop wajah yang sama dengan anotasi; jangan menambah active-speaker detection pada eksperimen utama.
-- Ambil 16 frame merata dari sequence crop. Klip pendek ditangani dengan pengulangan frame dan mask agar panjang batch konsisten.
+- Ambil sampai 16 frame merata dari sequence crop. Jika klip memiliki kurang dari 16 frame, gunakan frame yang ada; batch melakukan padding dinamis dan menyertakan mask.
 - Augmentasi visual hanya pada train; validation dan test memakai preprocessing deterministik.
 - Full-frame video dapat menjadi ablasi konteks terpisah, bukan mengganti input utama.
 
 ### Audio
 
-- Baca WAV mono 16 kHz; pad/truncate hingga batas 10 detik dan sertakan mask bila batch memakai padding.
+- Baca WAV mono 16 kHz tanpa memotong konten yang ada. Pakai dynamic padding ke durasi terpanjang dalam batch, attention mask, dan optional length-bucketing. Maksimum aktual 10,001 s menjadi batas verifikasi, bukan panjang padding tetap.
 - Baseline ringan dapat memakai log-Mel; encoder pretrained menerima waveform sesuai processor/model-nya.
 
 ### Teks
@@ -95,20 +109,20 @@ Kunci definisi operasional sebelum coding agar istilah arsitektur sesuai impleme
 
 | Strategi | Rencana operasional |
 |---|---|
-| Early fusion | Gabungkan fitur tingkat awal dari ketiga modalitas sebelum classifier/encoder bersama. Pilih fitur awal yang feasible dan terdokumentasi; jangan menyebut concatenation embedding akhir sebagai early fusion. |
+| Early fusion | **Input/token-level fusion:** buat fitur awal per modalitas (audio log-Mel, fitur frame wajah dari crop yang sama, embedding token teks sebelum contextual encoder), proyeksikan ke dimensi sama, tambahkan modality/position embedding, concatenate sequence, lalu proses dengan shared encoder. Teks tidak punya timestamp per kata; jangan klaim word-to-frame alignment. |
 | Intermediate fusion | Encoder per modalitas menghasilkan embedding; proyeksikan ke dimensi kompatibel, concatenate, lalu classifier/MLP bersama. |
 | Late fusion | Classifier unimodal menghasilkan probabilitas; rata-rata probabilitas menjadi baseline tetap. Bobot atau kalibrasi hanya boleh dipilih dari validation. |
-| Cross-attention | Proyeksikan sequence embedding modalitas ke dimensi bersama; terapkan cross-attention, lalu pooling dan classifier. Mulai dari satu desain yang tetap, misalnya teks sebagai query ke audio dan visual. |
+| Cross-attention | Proyeksikan sequence embedding modalitas ke dimensi bersama; gunakan positional/modality encoding serta padding mask; terapkan cross-attention, lalu pooling dan classifier. Mulai dari satu desain yang tetap, misalnya teks sebagai query ke audio dan visual. Teks tidak punya timestamp per kata. |
 
 Untuk perbandingan adil, gunakan data, fold, seed, metrik, dan encoder dasar yang sama sejauh mungkin. Bila Early Fusion memakai fitur berbeda dari metode lain, nyatakan batas perbandingan tersebut secara eksplisit.
 
-**Keputusan metodologi yang perlu disepakati sebelum implementasi:** fitur dan encoder persis untuk Early Fusion. Jika definisi yang valid dan feasible belum ditemukan, laporkan tiga metode yang dapat didefinisikan dengan benar daripada memberi label fusion yang keliru.
+**Keputusan metodologi sebelum implementasi:** tetapkan backbone ringan/feature front-end yang dipakai untuk Early Fusion dan ukur biaya pada GPU 8 GB. Jika front-end itu tidak feasible, jangan mengubah nama intermediate fusion menjadi early; laporkan metode yang terdefinisi valid.
 
 ## 6. Ablation, tuning, dan fine-tuning selektif
 
 1. Pada kandidat fusion utama, jalankan 7 kombinasi modalitas: text, audio, visual, text+audio, text+visual, audio+visual, dan ketiganya.
 2. Gunakan modality dropout hanya jika direncanakan sejak awal, lalu samakan protokol antar-model yang dibandingkan.
-3. Tuning terbatas dilakukan hanya pada validation group di dalam outer-train. Simpan konfigurasi yang diuji; outer-test tidak disentuh.
+3. Tuning terbatas dan pemilihan konfigurasi dilakukan hanya pada inner validation group di outer-train. Simpan konfigurasi yang diuji; outer-test tidak disentuh. Jangan mengklaim skor outer CV sebagai estimasi unbiased model pemenang jika pemenang dipilih dari outer-test scores.
 4. Setelah frozen baseline dan fusion selesai, pilih paling banyak satu atau dua backbone terbaik untuk fine-tuning.
 5. Fine-tuning dilakukan per outer fold dengan data train fold saja; early stopping pada validation group; evaluasi sekali pada outer-test.
 6. Gunakan mixed precision yang didukung GPU, batch yang lolos smoke test, gradient accumulation bila perlu, dan satu backbone aktif pada satu waktu.
@@ -119,9 +133,10 @@ Untuk perbandingan adil, gunakan data, fold, seed, metrik, dan encoder dasar yan
 
 - Metrik utama: **Macro-F1**.
 - Metrik pendamping: accuracy, precision/recall/F1 per kelas, balanced accuracy, confusion matrix.
-- Laporkan hasil per fold dan seed serta mean ± standard deviation; sertakan jumlah film dan sampel setiap fold.
-- Gabungkan prediksi outer-test menjadi prediksi out-of-fold untuk analisis error.
-- Jangan menganggap 15 skor (5 fold × 3 seed) sebagai 15 observasi independen untuk uji signifikansi; grup independennya tetap film dan jumlahnya hanya 22.
+- Laporkan hasil per fold dan seed serta mean ± standard deviation; pisahkan variasi antar-seed training dari variasi antar-fold.
+- Untuk ringkasan utama, rata-ratakan 3 training seed di dalam setiap outer fold, lalu laporkan mean/std dari 5 nilai fold; tampilkan variasi antar-seed secara terpisah.
+- Simpan prediksi outer-test per seed dan buat OOF predictions per seed; jika dirata-ratakan antar-seed, laporkan sebagai hasil ensemble terpisah.
+- Jangan menganggap 15 skor (5 fold × 3 model seed) sebagai 15 observasi independen untuk uji signifikansi; grup independennya tetap film dan jumlahnya hanya 22.
 - Analisis error menurut kelas, film, durasi, confidence, dan status anotasi jika metadata mendukung.
 - Laporkan hasil 6 kelas sebagai utama setelah keputusan disetujui; 7 kelas termasuk `jijik` sebagai sekunder.
 
