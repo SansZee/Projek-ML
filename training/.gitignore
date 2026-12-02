@@ -1,6 +1,7 @@
 __pycache__/
 *.py[cod]
 cache/
+prepared/
 runs/checkpoints/
 runs/logits/
 runs/smoke/
