@@ -44,6 +44,8 @@ face = [
 label = ["streamlit>=1.40"]
 # Tahap 8: kappa
 stats = ["scikit-learn>=1.5", "statsmodels>=0.14"]
+# EDA notebook
+eda = ["matplotlib>=3.9"]
 # Tahap 10-12: model dan tuning
 ml = [
   "torch>=2.6",
