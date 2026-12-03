@@ -5,6 +5,7 @@ prepared/
 runs/checkpoints/
 runs/logits/
 runs/smoke/
+encoder_search_results/
 *.pt
 *.pth
 *.npz
