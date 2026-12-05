@@ -90,6 +90,30 @@ MODEL_REGISTRY: dict[str, dict[str, dict[str, Any]]] = {
             "gmac": None,
             "input_size": "16 kHz waveform; dynamic length",
         },
+        "wavlm-base": {
+            "repo": "microsoft/wavlm-base",
+            "revision": "efa81aae7ff777e464159e0f877d54eac5b84f81",
+            "pretrained_from": "LibriSpeech 960 h; masked speech denoising + gated rel pos",
+            "params_m": 94.7,
+            "gmac": None,
+            "input_size": "16 kHz waveform; dynamic length",
+        },
+        "unispeech-sat-base": {
+            "repo": "microsoft/unispeech-sat-base",
+            "revision": "ca010627e5d232d9179ebdcd615eaa02cea382ed",
+            "pretrained_from": "LibriSpeech 960 h; speaker-aware contrastive prediction",
+            "params_m": 94.7,
+            "gmac": None,
+            "input_size": "16 kHz waveform; dynamic length",
+        },
+        "wavlm-base-plus": {
+            "repo": "microsoft/wavlm-base-plus",
+            "revision": "4c66d4806a428f2e922ccfa1a962776e232d487b",
+            "pretrained_from": "Mix 94k h (Libri-Light 60k + GigaSpeech 10k + VoxPopuli 24k); masked speech denoising + gated rel pos",
+            "params_m": 94.7,
+            "gmac": None,
+            "input_size": "16 kHz waveform; dynamic length",
+        },
     },
     "visual": {
         "convnext-tiny": {
