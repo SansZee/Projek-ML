@@ -2,12 +2,12 @@
 
 ## Steps
 
-- [ ] Bekukan dataset, label protocol, dan kontrak eksperimen.
+- [x] Bekukan dataset, label protocol, dan kontrak eksperimen.
 - [x] Bangun manifest training, preprocessing, dan pembagian film-level.
 - [x] Validasi loader dan jalankan smoke test tanpa training penuh.
-- [ ] Latih baseline unimodal dan tetapkan kandidat backbone.
-- [ ] Latih serta bandingkan empat strategi fusion dengan protokol yang sama.
-- [ ] Jalankan ablation dan fine-tuning selektif tanpa kebocoran fold.
+- [ ] Selesaikan pencarian & fine-tuning encoder unimodal (`02b`, `03b`, `04b`/`04c`) dan kunci 1 encoder terbaik per modalitas.
+- [ ] Latih serta bandingkan strategi fusion menggunakan encoder-encoder terbaik terpilih dengan protokol fold yang sama.
+- [ ] Jalankan ablation trimodal vs bimodal vs unimodal tanpa kebocoran fold.
 - [ ] Evaluasi, analisis keterbatasan, dan dokumentasikan hasil yang reproducible.
 
 ## Kondisi awal yang sudah diketahui
@@ -44,7 +44,7 @@
    - Jangan gabungkan `jijik` dengan `marah` tanpa dasar taksonomi yang disepakati.
 5. Catat keterbatasan label: mayoritas label hanya dinilai satu anotator; jangan menafsirkan agreement tinggi pada baris tunggal sebagai inter-rater reliability.
 
-**Keputusan pengguna sebelum implementasi:** setujui atau ubah pemakaian 6 kelas sebagai hasil utama dan 7 kelas sebagai hasil sekunder.
+**Keputusan yang sudah dikunci:** memakai 6 kelas (`senang`, `sedih`, `marah`, `takut`, `netral`, `terkejut`; 4.412 klip) sebagai hasil utama dan 7 kelas (menambahkan `jijik`; 4.488 klip) sebagai analisis sekunder.
 
 ## 2. Manifest training dan pembagian data
 
@@ -76,8 +76,8 @@
 
 ### Audio
 
-- Baca WAV mono 16 kHz tanpa memotong konten yang ada. Pakai dynamic padding ke durasi terpanjang dalam batch, attention mask, dan optional length-bucketing. Maksimum aktual 10,001 s menjadi batas verifikasi, bukan panjang padding tetap.
-- Baseline ringan dapat memakai log-Mel; encoder pretrained menerima waveform sesuai processor/model-nya.
+- Baca WAV mono 16 kHz tanpa pemotongan paksa 10 detik. Pakai dynamic padding ke durasi terpanjang dalam batch, attention mask, serta batas pengaman maksimum 20 detik (`max_audio_seconds=20.0`) untuk mencegah OOM saat fine-tuning.
+- Encoder pretrained menerima raw waveform sesuai processor/model-nya.
 
 ### Teks
 
@@ -90,44 +90,37 @@
 - Visualisasikan beberapa sequence face crop secara manual untuk memastikan crop masuk akal. Face dominan mungkin bukan pembicara; dokumentasikan sebagai limitasi.
 - Belum memulai training penuh sebelum tes ini lolos.
 
-## 4. Baseline unimodal
+## 4. Pencarian dan seleksi encoder unimodal
 
-Latih baseline dengan fold, seed, dan metrik yang sama:
+Protokol rinci pencarian encoder mengacu pada `training/docs/metodologi.md` dan dieksekusi oleh `training/encoder_search.py` pada 5 outer fold × 3 seed (`42`, `123`, `2026`):
 
-1. **Text-only:** TF-IDF + classifier ringan sebagai sanity baseline; kemudian encoder pretrained bahasa Inggris + head.
-2. **Audio-only:** log-Mel + CRNN sebagai baseline ringan; bandingkan dengan satu encoder pretrained (mis. wav2vec2 atau HuBERT).
-3. **Visual-only:** CNN pada frame wajah + temporal pooling/GRU kecil; mulai dari backbone ringan sebelum mencoba model lebih besar.
-4. Sertakan majority-class baseline sebagai batas bawah.
-5. Mulai dengan frozen pretrained feature + classifier head agar hemat VRAM dan mudah direproduksi.
-6. Hitung class weights dari train fold saja. Terapkan strategi imbalance yang sama pada eksperimen pembanding; jangan oversample validation/test.
+1. **Tahap A (*Frozen Screening*):** Membekukan encoder, men-cache embedding (teks: *attention-masked mean pooling*; audio: *mean+std*; visual: *mean+std* hingga 16 frame), lalu melatih linear head pada grid `lr` dan `weight_decay`.
+2. **Tahap B (*Fine-Tuning* Semua Kandidat):** Seluruh kandidat pada suatu modalitas di-fine-tune pada setiap outer fold dengan *linear warmup 10% + cosine decay*, class-weighted `CrossEntropyLoss` (dihitung dari train fold saja), AMP FP16, dan *early stopping* validation.
+3. **Seleksi Pemenang per Modalitas:** Satu encoder terbaik per modalitas dipilih dari **rata-rata `val_macro_f1` Tahap B lintas 5 outer fold** (bukan dari Tahap A dan bukan dari outer-test).
+4. **Kandidat & Batas bawah:** Sertakan majority-class baseline sebagai batas bawah. Semua checkpoint `.pt` (`fold{f}_{candidate}_seed{s}.pt`) dan `oof_predictions.csv` disimpan untuk seluruh kandidat agar evaluasi lanjutan dan fusion tidak perlu training ulang.
 
-Backbone spesifik dipilih setelah cek lisensi, bobot tersedia, tokenizer/processor, kebutuhan VRAM, dan smoke test di mesin 8 GB. Jangan memuat tiga encoder besar untuk fine-tuning sekaligus.
+Jangan memuat tiga encoder besar untuk *full fine-tuning* serentak pada GPU 6–8 GB.
 
-## 5. Empat strategi fusion
+## 5. Strategi fusion dengan encoder-encoder terbaik
 
-Kunci definisi operasional sebelum coding agar istilah arsitektur sesuai implementasi.
+Setelah masing-masing 1 encoder terbaik untuk **Teks**, **Audio**, dan **Visual** dikunci dari Tahap B, lakukan eksperimen fusion dengan protokol fold, seed, dan metrik yang sama:
 
 | Strategi | Rencana operasional |
 |---|---|
-| Early fusion | **Input/token-level fusion:** buat fitur awal per modalitas (audio log-Mel, fitur frame wajah dari crop yang sama, embedding token teks sebelum contextual encoder), proyeksikan ke dimensi sama, tambahkan modality/position embedding, concatenate sequence, lalu proses dengan shared encoder. Teks tidak punya timestamp per kata; jangan klaim word-to-frame alignment. |
-| Intermediate fusion | Encoder per modalitas menghasilkan embedding; proyeksikan ke dimensi kompatibel, concatenate, lalu classifier/MLP bersama. |
-| Late fusion | Classifier unimodal menghasilkan probabilitas; rata-rata probabilitas menjadi baseline tetap. Bobot atau kalibrasi hanya boleh dipilih dari validation. |
-| Cross-attention | Proyeksikan sequence embedding modalitas ke dimensi bersama; gunakan positional/modality encoding serta padding mask; terapkan cross-attention, lalu pooling dan classifier. Mulai dari satu desain yang tetap, misalnya teks sebagai query ke audio dan visual. Teks tidak punya timestamp per kata. |
+| **Late Fusion** (Baseline) | Menggabungkan probabilitas `oof_predictions.csv` dari 3 encoder terbaik per fold (rata-rata terbobot / *meta-classifier* Logistic Regression yang dituning di inner validation tiap fold). |
+| **Feature Concat + MLP** (*Intermediate Fusion*) | Mengekstrak fitur dari checkpoint terbaik masing-masing encoder (per fold, tanpa kebocoran test), memproyeksikan tiap modalitas ke dimensi seragam (mis. `256-d` + `LayerNorm`), `concatenate`, lalu melatih MLP classifier. |
+| **Gated Multimodal Fusion** | Menambahkan *gating network* di atas proyeksi `256-d` tiap modalitas sehingga model dapat mengecilkan bobot modalitas yang sedang *noisy*/rusak pada suatu klip (mis. wajah gelap atau audio tertutup musik latar). |
+| **Cross-Modal Attention** | Memproyeksikan representasi/sequence dari 3 encoder ke dimensi bersama, menerapkan *cross-attention* (dengan *padding mask* dan *modality encoding*), lalu pooling dan classifier. |
 
-Untuk perbandingan adil, gunakan data, fold, seed, metrik, dan encoder dasar yang sama sejauh mungkin. Bila Early Fusion memakai fitur berbeda dari metode lain, nyatakan batas perbandingan tersebut secara eksplisit.
+Untuk menjaga perbandingan tetap adil dan aman di VRAM 6–8 GB, seluruh strategi *joint/intermediate fusion* menggunakan **3 encoder terbaik yang sama**, dilatih di atas *fold-specific features* atau dengan backbone encoder dibekukan / *partial unfreeze* blok akhir saja.
 
-**Keputusan metodologi sebelum implementasi:** tetapkan backbone ringan/feature front-end yang dipakai untuk Early Fusion dan ukur biaya pada GPU 8 GB. Jika front-end itu tidak feasible, jangan mengubah nama intermediate fusion menjadi early; laporkan metode yang terdefinisi valid.
+## 6. Ablation dan evaluasi lanjutan
 
-## 6. Ablation, tuning, dan fine-tuning selektif
-
-1. Pada kandidat fusion utama, jalankan 7 kombinasi modalitas: text, audio, visual, text+audio, text+visual, audio+visual, dan ketiganya.
-2. Gunakan modality dropout hanya jika direncanakan sejak awal, lalu samakan protokol antar-model yang dibandingkan.
-3. Tuning terbatas dan pemilihan konfigurasi dilakukan hanya pada inner validation group di outer-train. Simpan konfigurasi yang diuji; outer-test tidak disentuh. Jangan mengklaim skor outer CV sebagai estimasi unbiased model pemenang jika pemenang dipilih dari outer-test scores.
-4. Setelah frozen baseline dan fusion selesai, pilih paling banyak satu atau dua backbone terbaik untuk fine-tuning.
-5. Fine-tuning dilakukan per outer fold dengan data train fold saja; early stopping pada validation group; evaluasi sekali pada outer-test.
-6. Gunakan mixed precision yang didukung GPU, batch yang lolos smoke test, gradient accumulation bila perlu, dan satu backbone aktif pada satu waktu.
-7. Cache frozen pretrained features boleh dibuat sekali untuk semua sampel jika bobot tidak dilatih/adaptasi pada data proyek. Fitur dari backbone yang di-fine-tune harus dibuat terpisah untuk setiap fold.
-8. Jika komputasi dibagi ke beberapa komputer, samakan hash dataset, model, preprocessing, dan split; gabungkan hasil/cache memakai ID yang jelas.
+1. Pada arsitektur fusion pemenang, jalankan **ablation 7 kombinasi modalitas**: `text`, `audio`, `visual`, `text+audio`, `text+visual`, `audio+visual`, dan `text+audio+visual` pada 5 outer fold yang sama.
+2. Gunakan *modality dropout* hanya jika direncanakan sejak awal, lalu samakan protokol antar-model yang dibandingkan.
+3. Tuning hyperparameter fusion (LR, dropout, dimensi proyeksi, bobot gate/loss) dilakukan hanya pada **inner validation** di dalam outer-train. `outer-test` tidak disentuh selama tuning atau pemilihan arsitektur.
+4. Evaluasi sekunder **7-kelas** (memasukkan kembali 76 klip `jijik`) dijalankan setelah model fusion utama terkunci.
+5. Jika komputasi dibagi ke beberapa laptop, samakan hash `manifest.csv`/`folds.csv`, revision checkpoint, preprocessing, dan versi environment.
 
 ## 7. Evaluasi dan pelaporan
 
@@ -154,6 +147,5 @@ Susun laporan akhir yang membedakan hasil, keterbatasan, dan keputusan metodolog
 
 ## Batas rencana
 
-- Tidak mengubah data atau memulai training sebelum rencana dan keputusan metodologi disetujui.
-- Tidak menghapus pipeline/dataset lama; eksperimen baru dipisah agar asal-usul hasil jelas.
-- Asumsi compute saat perencanaan: GPU 8 GB sebagaimana disampaikan pengguna. Spesifikasi aktual dan estimasi waktu perlu diverifikasi sebelum run panjang.
+- Tidak menghapus pipeline/dataset lama; eksperimen baru dipisah di `training/encoder_search_results/` dan folder fusion terpisah agar asal-usul hasil jelas.
+- Target compute pelatihan: GPU laptop 6–8 GB VRAM (termasuk mesin RTX 5060 Laptop 8 GB dan RTX 4050 Laptop 6 GB yang sudah diverifikasi).

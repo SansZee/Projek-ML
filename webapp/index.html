@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Emotion Lens — Analisis emosi live</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&family=Fira+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/src/styles.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="rail">
+    <div class="brand">
+      <span class="brand-mark">E</span>
+      <div><strong>EMOTION</strong><small>LENS / MULTIMODAL</small></div>
+    </div>
+    <nav>
+      <p class="eyebrow">MENU</p>
+      <a class="nav-item is-active" href="#"><span class="dot"></span>Rekam live</a>
+      <a class="nav-item is-muted" href="#transcript">Riwayat</a>
+      <a class="nav-item is-muted" href="#pipeline">Model</a>
+      <a class="nav-item is-muted" href="#about">Tentang proyek</a>
+    </nav>
+    <p class="eyebrow">STATUS INPUT</p>
+    <p class="rail-status" id="cam-status"><span class="dot"></span>Kamera menunggu izin</p>
+    <p class="rail-status" id="mic-status"><span class="dot"></span>Mikrofon menunggu izin</p>
+    <div class="privacy">
+      <strong>Privasi terjaga</strong>
+      <p>Rekaman dikirim ke server lokalmu dan tidak diunggah ke mana pun.</p>
+    </div>
+  </aside>
+
+  <div class="content">
+    <header class="topbar">
+      <span class="crumb">Proyek&nbsp;&nbsp;/&nbsp;&nbsp;Rekam live</span>
+      <span class="chip" id="session-chip" data-tone="muted">SESI MENUNGGU</span>
+      <span class="avatar">KL</span>
+    </header>
+
+    <main>
+      <div class="page-head">
+        <div>
+          <h1>Analisis emosi live</h1>
+          <p>Rekam percakapan; Emotion Lens membaca ucapan, nada suara, dan ekspresi.</p>
+        </div>
+        <span class="chip" id="ready-chip" data-tone="muted">MENYIAPKAN…</span>
+      </div>
+
+      <section class="steps" id="steps">
+        <div class="step is-current" data-step="0"><span class="step-no">01</span><span>TANGKAP INPUT</span></div>
+        <div class="step-link"></div>
+        <div class="step" data-step="1"><span class="step-no">02</span><span>TRANSKRIP + POTONGAN</span></div>
+        <div class="step-link"></div>
+        <div class="step" data-step="2"><span class="step-no">03</span><span>PREDIKSI EMOSI</span></div>
+      </section>
+
+      <section class="grid">
+        <article class="panel camera-panel">
+          <header class="panel-head">
+            <div><h2>Pratinjau kamera</h2><p>Pastikan posisi wajah sebelum mulai</p></div>
+            <span class="chip" id="camera-chip" data-tone="muted">KAMERA MENUNGGU</span>
+          </header>
+          <div class="viewport" id="viewport">
+            <video id="preview" autoplay muted playsinline></video>
+            <div class="viewport-overlay">
+              <span class="chip" id="preview-chip" data-tone="muted">PRATINJAU</span>
+              <span class="mono" id="rec-time">00:00</span>
+            </div>
+            <div class="viewport-empty" id="viewport-empty">
+              <div class="cam-badge" aria-hidden="true">
+                <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4 7h3l1.5-2h7L17 7h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z"/>
+                  <circle cx="12" cy="12.5" r="3.2"/>
+                </svg>
+              </div>
+              <strong>Kamera belum aktif</strong>
+              <span>Izinkan akses kamera &amp; mikrofon di browser.</span>
+            </div>
+          </div>
+          <p class="device-line" id="device-line">Kamera internal · Mikrofon aktif</p>
+          <div class="actions">
+            <button class="btn btn-primary" id="record-btn" disabled>
+              <span id="record-label">Mulai rekam</span><span class="rec-dot" aria-hidden="true"></span>
+            </button>
+            <button class="btn btn-ghost" id="stop-btn" hidden>Stop &amp; analisis</button>
+            <button class="btn btn-neutral" id="device-btn">Atur perangkat</button>
+          </div>
+          <p class="hint" id="camera-hint" hidden></p>
+        </article>
+
+        <article class="panel" id="pipeline">
+          <header class="panel-head">
+            <div><h2>Alur analisis</h2><p>Yang terjadi setelah kamu mulai merekam</p></div>
+          </header>
+          <ol class="pipeline">
+            <li data-state="ready"><span class="p-no">1</span><div><strong>Tangkap input</strong><small>Video + audio</small></div><span class="chip">SIAP</span></li>
+            <li data-state="idle"><span class="p-no">2</span><div><strong>Transkripsi suara</strong><small>Teks muncul otomatis</small></div><span class="chip">SAAT REKAM</span></li>
+            <li data-state="idle"><span class="p-no">3</span><div><strong>Pisahkan klip</strong><small>Potongan video + audio</small></div><span class="chip">BERIKUTNYA</span></li>
+            <li data-state="idle"><span class="p-no">4</span><div><strong>Prediksi emosi</strong><small>Gabungan tiga modalitas</small></div><span class="chip">BERIKUTNYA</span></li>
+          </ol>
+          <p class="note">Perekaman hanya dimulai setelah konfirmasi.</p>
+        </article>
+
+        <article class="panel" id="transcript">
+          <header class="panel-head">
+            <div><h2>Transkrip langsung</h2></div>
+            <span class="chip" id="transcript-chip" data-tone="muted">MENUNGGU UCAPAN</span>
+          </header>
+          <div class="transcript-empty" id="transcript-empty">
+            <strong>Transkrip akan muncul di sini</strong>
+            <p>Saat rekaman berhenti, ucapan diubah menjadi teks dan dikelompokkan menjadi potongan klip. Klik satu baris untuk melihat klipnya.</p>
+            <span class="mono muted-line">PEMBICARA — WAKTU — TRANSKRIP</span>
+          </div>
+          <ul class="segments" id="segments" hidden></ul>
+          <div class="clip-preview" id="clip-preview" hidden>
+            <video id="clip-video" controls playsinline></video>
+            <audio id="clip-audio" controls></audio>
+          </div>
+        </article>
+
+        <article class="panel" id="prediction">
+          <header class="panel-head">
+            <div><h2>Prediksi emosi</h2></div>
+            <span class="chip" id="model-chip" data-tone="muted">MODEL…</span>
+          </header>
+          <div class="prediction-body">
+            <div id="prediction-empty">
+              <strong>Siap saat kamu mulai</strong>
+              <p>Model menggabungkan transkrip, nada audio, dan ekspresi wajah setelah klip dipilih.</p>
+              <div class="class-grid" id="class-grid"></div>
+            </div>
+            <div id="prediction-result" hidden>
+              <p class="predicted"><span id="predicted-label">—</span><span class="mono" id="predicted-conf"></span></p>
+              <ul class="bars" id="bars"></ul>
+              <div class="weights" id="weights" hidden></div>
+            </div>
+            <div id="prediction-note" class="note note-warn" hidden></div>
+          </div>
+        </article>
+      </section>
+    </main>
+  </div>
+</div>
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>
