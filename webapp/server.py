@@ -4,21 +4,30 @@ Jalankan:
     uv run --project dataset-maker python webapp/server.py
 lalu buka http://127.0.0.1:8765
 
-Model emosi butuh checkpoint fusi di ``training/runs/checkpoints/*.pt``; tanpa itu
-UI tetap berjalan (rekam + transkrip + potong klip) dan panel prediksi menampilkan
-alasannya.
+Mendukung:
+1. Streaming rekaman live -> transkripsi incremental -> auto-clipping (.mp4 + .wav)
+   secara realtime saat pengguna berbicara & menjeda kalimat.
+2. Fallback rekam-lalu-transkrip (/api/transcribe & /api/clip).
+3. Prediksi emosi multimodal (/api/predict) bila checkpoint fusi tersedia.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import threading
 import uuid
+import wave
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse
@@ -36,13 +45,90 @@ STATIC_DIR = APP_DIR / "static"
 SESSION_ROOT = new_workdir()
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3-turbo")
 WHISPER_LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "en")
-# VAD memotong senyap/musik. Matikan dengan WHISPER_VAD=0 (mis. untuk bisikan).
-WHISPER_VAD = os.environ.get("WHISPER_VAD", "1").lower() not in ("0", "false", "no")
+# Silero VAD opsional; secara default memakai energy+word_timestamps agar ucapan singkat tidak terbuang.
+WHISPER_VAD = os.environ.get("WHISPER_VAD", "0").lower() in ("1", "true", "yes")
+
+AVAILABLE_WHISPER_MODELS = ["large-v3-turbo", "small", "base", "tiny.en", "tiny"]
+AVAILABLE_LANGUAGES = [
+    {"code": "en", "label": "English (en)"},
+    {"code": "id", "label": "Indonesia (id)"},
+    {"code": "auto", "label": "Auto-detect"},
+]
+PHANTOM_PHRASES = {
+    "you",
+    "thank you",
+    "thanks",
+    "thanks for watching",
+    "thank you for watching",
+    "bye",
+    "bye bye",
+    "subtitles by",
+    "amara org",
+    "terima kasih",
+}
+_PUNCT_ONLY_RE = re.compile(r"^[\W_]+$")
+_CUDA_PRELOADED = False
 
 _predictor = EmotionPredictor()
-_asr: Any = None
+_asr_lock = threading.Lock()
+_asr_models: dict[tuple[str, str], Any] = {}
+_asr_active_model: str = WHISPER_MODEL
 _asr_device: str | None = None
 _asr_error: str | None = None
+
+_sessions_lock = threading.Lock()
+_sessions: dict[str, LiveSession] = {}
+
+
+@dataclass
+class LiveSession:
+    """Status sesi perekaman live dan kursor pemotongan klip realtime."""
+
+    media_id: str
+    workdir: Path
+    source_path: Path
+    language: str
+    model_name: str
+    committed_end: float = 0.0
+    next_index: int = 0
+    chunks_received: int = 0
+    committed_segments: list[dict[str, Any]] = field(default_factory=list)
+    finalized: bool = False
+    io_lock: threading.Lock = field(default_factory=threading.Lock)
+    proc_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _preload_cuda_libs() -> list[str]:
+    """Muat cuBLAS/cuDNN dari site-packages ``nvidia/*`` agar ctranslate2 CUDA jalan di Windows/Linux."""
+    global _CUDA_PRELOADED
+    if _CUDA_PRELOADED:
+        return []
+    _CUDA_PRELOADED = True
+
+    import ctypes
+    import sysconfig
+
+    root = Path(sysconfig.get_paths()["purelib"]) / "nvidia"
+    if not root.exists():
+        return []
+
+    if sys.platform == "win32":
+        libraries = sorted(root.glob("*/bin/*.dll"))
+    else:
+        libraries = sorted(root.glob("cublas/lib/lib*.so*")) + sorted(root.glob("cudnn/lib/lib*.so*"))
+    loaded: list[str] = []
+    for library in libraries:
+        try:
+            if sys.platform == "win32":
+                os.add_dll_directory(str(library.parent))
+                if str(library.parent) not in os.environ.get("PATH", ""):
+                    os.environ["PATH"] = str(library.parent) + os.pathsep + os.environ.get("PATH", "")
+            else:
+                ctypes.CDLL(str(library), mode=ctypes.RTLD_GLOBAL)
+            loaded.append(library.name)
+        except OSError:
+            continue
+    return loaded
 
 
 def _classes() -> list[str]:
@@ -55,6 +141,7 @@ def _classes() -> list[str]:
 
 
 def _cuda_available() -> bool:
+    _preload_cuda_libs()
     try:
         import ctranslate2
 
@@ -63,58 +150,452 @@ def _cuda_available() -> bool:
         return False
 
 
-def _load_asr(force_cpu: bool = False) -> Any:
-    """Muat faster-whisper sekali; error disimpan supaya tidak diulang tiap request."""
-    global _asr, _asr_device, _asr_error
+def _normalize_language(lang: str | None) -> str | None:
+    if lang is None:
+        return None
+    val = str(lang).strip().lower()
+    if val in ("", "auto", "none"):
+        return None
+    return val
+
+
+def _resolve_model_name(name: str | None) -> str:
+    candidate = str(name or WHISPER_MODEL).strip()
+    if candidate in AVAILABLE_WHISPER_MODELS or candidate == WHISPER_MODEL:
+        return candidate
+    return WHISPER_MODEL
+
+
+def _load_asr(model_name: str | None = None, force_cpu: bool = False) -> Any:
+    """Muat faster-whisper sekali per (model, device); fallback aman bila CUDA tidak lengkap."""
+    global _asr_active_model, _asr_device, _asr_error
+    chosen = _resolve_model_name(model_name)
     wanted = "cpu" if force_cpu else ("cuda" if _cuda_available() else "cpu")
-    if _asr is not None and _asr_device == wanted:
-        return _asr
-    if _asr_error and wanted == "cpu":
-        raise RuntimeError(_asr_error)
-    try:
-        from faster_whisper import WhisperModel
+    key = (chosen, wanted)
 
-        compute = "int8_float16" if wanted == "cuda" else "int8"
-        _asr = WhisperModel(WHISPER_MODEL, device=wanted, compute_type=compute)
-        _asr_device = wanted
-        _asr_error = None
-        print(f"[asr] model '{WHISPER_MODEL}' di {wanted} ({compute})")
-        return _asr
-    except Exception as exc:  # noqa: BLE001 - alasan ditampilkan ke pengguna
-        _asr, _asr_device = None, None
-        _asr_error = f"Gagal memuat model ASR '{WHISPER_MODEL}': {type(exc).__name__}: {exc}"
-        raise RuntimeError(_asr_error) from exc
+    with _asr_lock:
+        if key in _asr_models:
+            _asr_active_model = chosen
+            _asr_device = wanted
+            return _asr_models[key]
+        try:
+            from faster_whisper import WhisperModel
 
-
-def _transcribe_segments(audio: Path, force_cpu: bool = False) -> list[dict[str, Any]]:
-    model = _load_asr(force_cpu)
-
-    def run(use_vad: bool) -> list[dict[str, Any]]:
-        segments_iter, _info = model.transcribe(
-            str(audio),
-            language=WHISPER_LANGUAGE,
-            beam_size=5,
-            word_timestamps=False,
-            vad_filter=use_vad,
-            vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 200} if use_vad else None,
-            condition_on_previous_text=False,
-        )
-        return [
-            {"id": f"s{i}", "start": round(float(s.start), 2), "end": round(float(s.end), 2), "text": s.text.strip()}
-            for i, s in enumerate(segments_iter)
-            if s.text.strip()
-        ]
-
-    if not WHISPER_VAD:
-        return run(False)
-    try:
-        return run(True)
-    except Exception:  # noqa: BLE001 - Silero VAD butuh onnxruntime, bisa tidak terpasang
-        return run(False)
+            compute = "int8_float16" if wanted == "cuda" else "int8"
+            model = WhisperModel(chosen, device=wanted, compute_type=compute)
+            _asr_models[key] = model
+            _asr_active_model = chosen
+            _asr_device = wanted
+            _asr_error = None
+            print(f"[asr] model '{chosen}' di {wanted} ({compute})")
+            return model
+        except Exception as exc:  # noqa: BLE001 - alasan ditampilkan ke pengguna
+            _asr_error = f"Gagal memuat model ASR '{chosen}' ({wanted}): {type(exc).__name__}: {exc}"
+            raise RuntimeError(_asr_error) from exc
 
 
 def _run_ffmpeg(*args: str) -> None:
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args], check=True)
+
+
+def _read_wav_mono_float(wav_path: Path) -> tuple[np.ndarray, int]:
+    """Baca WAV PCM 16-bit mono ke array float32 [-1, 1] beserta sample rate."""
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = wf.getframerate()
+        channels = wf.getnchannels()
+        raw = wf.readframes(wf.getnframes())
+    if not raw:
+        return np.zeros(0, dtype=np.float32), sr
+    arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        arr = arr.reshape(-1, channels).mean(axis=1)
+    return arr, sr
+
+
+def _write_wav_mono_float(wav_path: Path, samples: np.ndarray, sr: int = 16000) -> None:
+    clipped = np.clip(samples, -1.0, 1.0)
+    pcm = (clipped * 32767.0).astype(np.int16)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+
+def _prepare_asr_wav(raw_wav: Path, out_wav: Path, *, start_s: float = 0.0, end_s: float | None = None) -> tuple[np.ndarray, float]:
+    """Siapkan potongan WAV terfilter untuk ASR dan kembalikan array PCM raw slice + durasi."""
+    samples, sr = _read_wav_mono_float(raw_wav)
+    i0 = max(0, min(len(samples), int(round(start_s * sr))))
+    i1 = len(samples) if end_s is None else max(i0, min(len(samples), int(round(end_s * sr))))
+    seg_samples = samples[i0:i1]
+    if len(seg_samples) == 0:
+        return seg_samples, 0.0
+
+    # Naikkan gain perlahan jika sinyal mikrofon laptop sangat pelan (tanpa meledakkan noise hening).
+    peak = float(np.max(np.abs(seg_samples)))
+    boosted = seg_samples
+    if 0.006 <= peak < 0.25:
+        gain = min(4.0, 0.45 / peak)
+        boosted = seg_samples * gain
+
+    tmp_slice = out_wav.with_name(out_wav.stem + "_slice.wav")
+    _write_wav_mono_float(tmp_slice, boosted, sr)
+    _run_ffmpeg(
+        "-i", str(tmp_slice),
+        "-vn", "-ac", "1", "-ar", str(sr),
+        "-af", "highpass=f=80,lowpass=f=7600",
+        "-c:a", "pcm_s16le", str(out_wav),
+    )
+    tmp_slice.unlink(missing_ok=True)
+    return seg_samples, float(len(seg_samples) / sr)
+
+
+def _slice_rms(samples: np.ndarray, start_local: float, end_local: float, sr: int = 16000) -> float:
+    if len(samples) == 0:
+        return 0.0
+    i0 = max(0, min(len(samples), int(round(start_local * sr))))
+    i1 = max(i0 + 1, min(len(samples), int(round(end_local * sr))))
+    chunk = samples[i0:i1]
+    if len(chunk) == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(chunk))))
+
+
+def _peak_frame_rms(samples: np.ndarray, sr: int = 16000, frame_ms: int = 200) -> float:
+    if len(samples) == 0:
+        return 0.0
+    step = max(1, int(sr * frame_ms / 1000))
+    peaks = [float(np.sqrt(np.mean(np.square(samples[i : i + step])))) for i in range(0, len(samples), step)]
+    return max(peaks) if peaks else 0.0
+
+
+def _is_phantom_text(text: str, *, rms: float, avg_prob: float, no_speech_prob: float) -> bool:
+    cleaned = re.sub(r"[^\w\s]", "", text.lower()).strip()
+    if not cleaned or _PUNCT_ONLY_RE.match(text.strip()):
+        return True
+    if rms < 0.0020:
+        return True
+    if cleaned in PHANTOM_PHRASES and (rms < 0.008 or avg_prob < 0.55 or no_speech_prob > 0.45):
+        return True
+    return False
+
+
+def split_utterances_from_segments(
+    segments: list[Any],
+    samples: np.ndarray,
+    *,
+    sr: int = 16000,
+    time_offset: float = 0.0,
+    committed_end: float = 0.0,
+    pause_split_s: float = 0.55,
+    max_clip_s: float = 7.5,
+) -> list[dict[str, Any]]:
+    """Pecah segmen Whisper (ber-word_timestamps) menjadi potongan ujaran natural bebas halusinasi."""
+    words: list[dict[str, Any]] = []
+    for seg in segments:
+        seg_text = (getattr(seg, "text", None) if not isinstance(seg, dict) else seg.get("text", "")) or ""
+        seg_text = seg_text.strip()
+        if not seg_text:
+            continue
+        no_speech = float(getattr(seg, "no_speech_prob", 0.0) if not isinstance(seg, dict) else seg.get("no_speech_prob", 0.0) or 0.0)
+        avg_logp = float(getattr(seg, "avg_logprob", 0.0) if not isinstance(seg, dict) else seg.get("avg_logprob", 0.0) or 0.0)
+        comp_ratio = float(getattr(seg, "compression_ratio", 1.0) if not isinstance(seg, dict) else seg.get("compression_ratio", 1.0) or 1.0)
+
+        if no_speech > 0.65 and avg_logp < -0.85:
+            continue
+        if comp_ratio > 2.4:
+            continue
+
+        seg_words = getattr(seg, "words", None) if not isinstance(seg, dict) else seg.get("words")
+        if seg_words:
+            for w in seg_words:
+                w_txt = str(getattr(w, "word", None) if not isinstance(w, dict) else w.get("word", ""))
+                w_start = getattr(w, "start", None) if not isinstance(w, dict) else w.get("start")
+                w_end = getattr(w, "end", None) if not isinstance(w, dict) else w.get("end")
+                w_prob = float(getattr(w, "probability", 0.5) if not isinstance(w, dict) else w.get("probability", 0.5) or 0.5)
+                if w_start is None or w_end is None or not w_txt.strip():
+                    continue
+                gs = float(w_start) + time_offset
+                ge = max(gs + 0.02, float(w_end) + time_offset)
+                if committed_end > 0.0 and (gs + ge) * 0.5 <= committed_end + 0.05:
+                    continue
+                words.append({"word": w_txt, "start": gs, "end": ge, "prob": w_prob, "no_speech": no_speech})
+        else:
+            s0 = float(getattr(seg, "start", 0.0) if not isinstance(seg, dict) else seg.get("start", 0.0)) + time_offset
+            s1 = max(s0 + 0.1, float(getattr(seg, "end", 0.0) if not isinstance(seg, dict) else seg.get("end", 0.0)) + time_offset)
+            if committed_end > 0.0 and (s0 + s1) * 0.5 <= committed_end + 0.05:
+                continue
+            words.append({"word": " " + seg_text, "start": s0, "end": s1, "prob": 0.5, "no_speech": no_speech})
+
+    if not words:
+        return []
+
+    groups: list[list[dict[str, Any]]] = [[words[0]]]
+    for w in words[1:]:
+        cur = groups[-1]
+        prev = cur[-1]
+        gap = w["start"] - prev["end"]
+        cur_dur = prev["end"] - cur[0]["start"]
+        ends_sentence = prev["word"].rstrip().endswith((".", "?", "!"))
+        if gap >= pause_split_s or (ends_sentence and cur_dur >= 1.2 and gap >= 0.22) or (w["end"] - cur[0]["start"] >= max_clip_s):
+            groups.append([w])
+        else:
+            cur.append(w)
+
+    utterances: list[dict[str, Any]] = []
+    for grp in groups:
+        raw_text = "".join(item["word"] for item in grp)
+        text = re.sub(r"\s+", " ", raw_text).strip()
+        u_start = round(max(0.0, grp[0]["start"]), 2)
+        u_end = round(max(u_start + 0.1, grp[-1]["end"]), 2)
+        avg_prob = float(np.mean([item["prob"] for item in grp]))
+        max_ns = float(max(item["no_speech"] for item in grp))
+        rms = _slice_rms(samples, u_start - time_offset, u_end - time_offset, sr=sr)
+        if _is_phantom_text(text, rms=rms, avg_prob=avg_prob, no_speech_prob=max_ns):
+            continue
+        utterances.append({"start": u_start, "end": u_end, "text": text, "avg_prob": round(avg_prob, 3)})
+    return utterances
+
+
+def _transcribe_audio_slice(
+    asr_wav: Path,
+    raw_samples: np.ndarray,
+    *,
+    time_offset: float = 0.0,
+    committed_end: float = 0.0,
+    language: str | None = None,
+    model_name: str | None = None,
+    force_cpu: bool = False,
+) -> list[dict[str, Any]]:
+    if _peak_frame_rms(raw_samples) < 0.0020:
+        return []
+
+    model = _load_asr(model_name, force_cpu=force_cpu)
+    lang_arg = _normalize_language(language)
+
+    def run(use_vad: bool) -> list[Any]:
+        kwargs: dict[str, Any] = {
+            "language": lang_arg,
+            "beam_size": 5,
+            "best_of": 5,
+            "word_timestamps": True,
+            "vad_filter": use_vad,
+            "condition_on_previous_text": False,
+            "compression_ratio_threshold": 2.2,
+            "no_speech_threshold": 0.65,
+            "temperature": [0.0, 0.2, 0.4],
+            "repetition_penalty": 1.15,
+            "no_repeat_ngram_size": 3,
+        }
+        if use_vad:
+            kwargs["vad_parameters"] = {"threshold": 0.35, "min_silence_duration_ms": 400, "speech_pad_ms": 200}
+            kwargs["hallucination_silence_threshold"] = 1.2
+        segs_iter, _info = model.transcribe(str(asr_wav), **kwargs)
+        return list(segs_iter)
+
+    try:
+        raw_segs = run(WHISPER_VAD)
+    except Exception:
+        if WHISPER_VAD:
+            raw_segs = run(False)
+        else:
+            raise
+
+    return split_utterances_from_segments(
+        raw_segs,
+        raw_samples,
+        time_offset=time_offset,
+        committed_end=committed_end,
+    )
+
+
+def _transcribe_with_cpu_fallback(
+    asr_wav: Path,
+    raw_samples: np.ndarray,
+    *,
+    time_offset: float = 0.0,
+    committed_end: float = 0.0,
+    language: str | None = None,
+    model_name: str | None = None,
+) -> list[dict[str, Any]]:
+    try:
+        return _transcribe_audio_slice(
+            asr_wav,
+            raw_samples,
+            time_offset=time_offset,
+            committed_end=committed_end,
+            language=language,
+            model_name=model_name,
+            force_cpu=False,
+        )
+    except Exception:  # noqa: BLE001
+        if _asr_device == "cuda" or _cuda_available():
+            return _transcribe_audio_slice(
+                asr_wav,
+                raw_samples,
+                time_offset=time_offset,
+                committed_end=committed_end,
+                language=language,
+                model_name=model_name,
+                force_cpu=True,
+            )
+        raise
+
+
+def _cut_media_clip(
+    source: Path,
+    workdir: Path,
+    start: float,
+    end: float,
+    *,
+    audio_full: Path | None = None,
+    prefix: str = "clip",
+) -> dict[str, Any]:
+    """Potong pasangan berkas WAV + MP4 untuk rentang waktu tertentu dan kembalikan URL."""
+    tag = f"{prefix}_{start:.2f}-{end:.2f}"
+    audio = workdir / f"{tag}.wav"
+    video = workdir / f"{tag}.mp4"
+    audio_src = audio_full if (audio_full is not None and audio_full.is_file()) else source
+    if not audio.is_file() or audio.stat().st_size == 0:
+        cut_audio(audio_src, audio, start, end)
+    if not video.is_file() or video.stat().st_size == 0:
+        _run_ffmpeg(
+            "-i", str(source),
+            "-ss", f"{start:.3f}", "-to", f"{end:.3f}",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-movflags", "+faststart", str(video),
+        )
+    return {
+        "audio_url": f"/sessions/{workdir.name}/{audio.name}",
+        "video_url": f"/sessions/{workdir.name}/{video.name}",
+        "start": round(start, 2),
+        "end": round(end, 2),
+    }
+
+
+def _process_live_session(session: LiveSession, *, final: bool = False) -> dict[str, Any]:
+    """Sinkronkan audio stream terkini, jalankan ASR inkremental, dan potong klip selesai."""
+    acquired = session.proc_lock.acquire(blocking=final)
+    if not acquired:
+        return {
+            "media_id": session.media_id,
+            "busy": True,
+            "committed_segments": list(session.committed_segments),
+            "newly_clipped": [],
+            "partial": None,
+            "finalized": session.finalized,
+        }
+    try:
+        if session.finalized:
+            return {
+                "media_id": session.media_id,
+                "busy": False,
+                "committed_segments": list(session.committed_segments),
+                "newly_clipped": [],
+                "partial": None,
+                "finalized": True,
+            }
+
+        snap = session.workdir / "snap.webm"
+        with session.io_lock:
+            if not session.source_path.is_file() or session.source_path.stat().st_size == 0:
+                return {
+                    "media_id": session.media_id,
+                    "busy": False,
+                    "duration": 0.0,
+                    "committed_segments": list(session.committed_segments),
+                    "newly_clipped": [],
+                    "partial": None,
+                    "finalized": final,
+                }
+            shutil.copy2(session.source_path, snap)
+
+        audio_full = session.workdir / "audio_full.wav"
+        _run_ffmpeg("-i", str(snap), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio_full))
+        all_samples, sr = _read_wav_mono_float(audio_full)
+        total_dur = float(len(all_samples) / sr)
+
+        window_start = max(0.0, session.committed_end - 0.20)
+        untranscribed = total_dur - session.committed_end
+        if not final and untranscribed < 1.0:
+            return {
+                "media_id": session.media_id,
+                "busy": False,
+                "duration": round(total_dur, 2),
+                "committed_segments": list(session.committed_segments),
+                "newly_clipped": [],
+                "partial": None,
+                "finalized": False,
+            }
+
+        asr_slice = session.workdir / "asr_slice.wav"
+        slice_samples, _ = _prepare_asr_wav(audio_full, asr_slice, start_s=window_start)
+        utterances = _transcribe_with_cpu_fallback(
+            asr_slice,
+            slice_samples,
+            time_offset=window_start,
+            committed_end=session.committed_end,
+            language=session.language,
+            model_name=session.model_name,
+        )
+
+        newly_clipped: list[dict[str, Any]] = []
+        partial: dict[str, Any] | None = None
+        for utt in utterances:
+            if utt["end"] <= session.committed_end + 0.12:
+                continue
+            utt_dur = utt["end"] - utt["start"]
+            is_complete = final or (utt["end"] <= total_dur - 0.65) or (utt_dur >= 6.5)
+            if not is_complete:
+                partial = {
+                    "start": round(utt["start"], 2),
+                    "end": round(utt["end"], 2),
+                    "text": utt["text"],
+                }
+                break
+
+            seg_id = f"s{session.next_index}"
+            session.next_index += 1
+            c_start = max(0.0, utt["start"] - 0.15)
+            c_end = min(total_dur, utt["end"] + 0.15)
+            clip_info = _cut_media_clip(
+                snap,
+                session.workdir,
+                c_start,
+                c_end,
+                audio_full=audio_full,
+                prefix=f"live_{seg_id}",
+            )
+            seg_obj = {
+                "id": seg_id,
+                "start": round(utt["start"], 2),
+                "end": round(utt["end"], 2),
+                "text": utt["text"],
+                "avg_prob": utt.get("avg_prob"),
+                "clipped": True,
+                "clip": clip_info,
+            }
+            session.committed_segments.append(seg_obj)
+            newly_clipped.append(seg_obj)
+            session.committed_end = max(session.committed_end, float(utt["end"]))
+
+        if final:
+            session.finalized = True
+
+        return {
+            "media_id": session.media_id,
+            "busy": False,
+            "duration": round(total_dur, 2),
+            "audio_url": f"/sessions/{session.media_id}/audio_full.wav",
+            "committed_segments": list(session.committed_segments),
+            "newly_clipped": newly_clipped,
+            "partial": partial,
+            "finalized": session.finalized,
+            "asr_device": _asr_device or "cpu",
+            "model": session.model_name,
+        }
+    finally:
+        session.proc_lock.release()
 
 
 def _session_dir(media_id: str) -> Path:
@@ -122,6 +603,17 @@ def _session_dir(media_id: str) -> Path:
     if not path.is_dir():
         raise FileNotFoundError(media_id)
     return path
+
+
+def _duration(path: Path) -> float:
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        return float(out)
+    except Exception:  # noqa: BLE001
+        return 0.0
 
 
 async def index(request: Request) -> FileResponse | JSONResponse:
@@ -141,10 +633,13 @@ def _health() -> dict[str, Any]:
     return {
         "classes": _classes(),
         "asr": {
-            "ready": _asr is not None,
-            "model": WHISPER_MODEL,
+            "ready": len(_asr_models) > 0,
+            "model": _asr_active_model,
+            "device": _asr_device or ("cuda" if _cuda_available() else "cpu"),
             "language": WHISPER_LANGUAGE,
             "vad": WHISPER_VAD,
+            "models": AVAILABLE_WHISPER_MODELS,
+            "languages": AVAILABLE_LANGUAGES,
             "error": _asr_error,
         },
         "model": model,
@@ -153,6 +648,95 @@ def _health() -> dict[str, Any]:
 
 async def health(_: Request) -> JSONResponse:
     return JSONResponse(_health())
+
+
+async def session_start(request: Request) -> JSONResponse:
+    try:
+        data = await request.json()
+    except Exception:  # noqa: BLE001
+        data = {}
+    media_id = uuid.uuid4().hex[:12]
+    workdir = SESSION_ROOT / media_id
+    workdir.mkdir(parents=True, exist_ok=True)
+    source = workdir / "source.webm"
+    session = LiveSession(
+        media_id=media_id,
+        workdir=workdir,
+        source_path=source,
+        language=str(data.get("language") or WHISPER_LANGUAGE),
+        model_name=_resolve_model_name(data.get("model")),
+    )
+    with _sessions_lock:
+        _sessions[media_id] = session
+    return JSONResponse({
+        "media_id": media_id,
+        "language": session.language,
+        "model": session.model_name,
+    })
+
+
+async def session_chunk(request: Request) -> JSONResponse:
+    media_id = str(request.path_params["media_id"])
+    with _sessions_lock:
+        session = _sessions.get(media_id)
+    if session is None:
+        return JSONResponse({"error": "Sesi rekaman tidak ditemukan."}, status_code=404)
+
+    try:
+        form = await request.form()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": f"Form chunk tidak valid: {exc}"}, status_code=400)
+    upload = form.get("chunk")
+    if upload is None or not hasattr(upload, "read"):
+        return JSONResponse({"error": "Data chunk tidak ditemukan."}, status_code=400)
+
+    payload = await upload.read()
+    with session.io_lock:
+        if payload:
+            with session.source_path.open("ab") as handle:
+                handle.write(payload)
+            session.chunks_received += 1
+        size = session.source_path.stat().st_size if session.source_path.is_file() else 0
+
+    return JSONResponse({"media_id": media_id, "chunks": session.chunks_received, "bytes": size})
+
+
+async def session_process(request: Request) -> JSONResponse:
+    media_id = str(request.path_params["media_id"])
+    with _sessions_lock:
+        session = _sessions.get(media_id)
+    if session is None:
+        return JSONResponse({"error": "Sesi rekaman tidak ditemukan."}, status_code=404)
+
+    try:
+        data = await request.json()
+    except Exception:  # noqa: BLE001
+        data = {}
+    final = bool(data.get("final", False))
+
+    try:
+        res = await asyncio.to_thread(_process_live_session, session, final=final)
+        return JSONResponse(res)
+    except subprocess.CalledProcessError as exc:
+        return JSONResponse({"error": f"Gagal memproses media live: {exc}"}, status_code=422)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=503)
+
+
+async def session_finalize(request: Request) -> JSONResponse:
+    media_id = str(request.path_params["media_id"])
+    with _sessions_lock:
+        session = _sessions.get(media_id)
+    if session is None:
+        return JSONResponse({"error": "Sesi rekaman tidak ditemukan."}, status_code=404)
+
+    try:
+        res = await asyncio.to_thread(_process_live_session, session, final=True)
+        return JSONResponse(res)
+    except subprocess.CalledProcessError as exc:
+        return JSONResponse({"error": f"Gagal memfinalisasi rekaman: {exc}"}, status_code=422)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=503)
 
 
 async def transcribe(request: Request) -> JSONResponse:
@@ -164,6 +748,9 @@ async def transcribe(request: Request) -> JSONResponse:
     upload = form.get("media")
     if upload is None or not hasattr(upload, "read"):
         return JSONResponse({"error": "Berkas rekaman tidak ditemukan."}, status_code=400)
+
+    language = str(form.get("language") or WHISPER_LANGUAGE)
+    model_name = _resolve_model_name(form.get("model"))
 
     media_id = uuid.uuid4().hex[:12]
     workdir = SESSION_ROOT / media_id
@@ -179,35 +766,38 @@ async def transcribe(request: Request) -> JSONResponse:
         return JSONResponse({"error": f"Audio tidak bisa dibaca: {exc}"}, status_code=422)
 
     duration = _duration(audio)
+    asr_wav = workdir / "asr_clean.wav"
+    raw_samples, _ = _prepare_asr_wav(audio, asr_wav)
     try:
-        segments = _transcribe_segments(audio)
+        utts = await asyncio.to_thread(
+            _transcribe_with_cpu_fallback,
+            asr_wav,
+            raw_samples,
+            language=language,
+            model_name=model_name,
+        )
     except Exception as exc:  # noqa: BLE001
-        if _asr_device == "cuda" or _cuda_available():
-            # GPU terdeteksi tapi runtime CUDA tidak lengkap: ulang sekali di CPU.
-            try:
-                segments = _transcribe_segments(audio, force_cpu=True)
-            except Exception as cpu_exc:  # noqa: BLE001
-                return JSONResponse({"error": str(cpu_exc)}, status_code=503)
-        else:
-            return JSONResponse({"error": str(exc)}, status_code=503)
+        return JSONResponse({"error": str(exc)}, status_code=503)
+
+    segments = [
+        {
+            "id": f"s{i}",
+            "start": u["start"],
+            "end": u["end"],
+            "text": u["text"],
+            "avg_prob": u.get("avg_prob"),
+        }
+        for i, u in enumerate(utts)
+    ]
 
     return JSONResponse({
         "media_id": media_id,
         "duration": round(duration, 2),
         "audio_url": f"/sessions/{media_id}/audio.wav",
         "segments": segments,
+        "asr_device": _asr_device or "cpu",
+        "model": model_name,
     })
-
-
-def _duration(path: Path) -> float:
-    try:
-        out = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
-            capture_output=True, text=True, check=True,
-        ).stdout.strip()
-        return float(out)
-    except Exception:  # noqa: BLE001
-        return 0.0
 
 
 async def clip(request: Request) -> JSONResponse:
@@ -222,24 +812,21 @@ async def clip(request: Request) -> JSONResponse:
     if end <= start:
         return JSONResponse({"error": "Rentang klip tidak valid."}, status_code=400)
 
-    tag = f"{start:.2f}-{end:.2f}"
-    audio = workdir / f"clip_{tag}.wav"
-    video = workdir / f"clip_{tag}.mp4"
     source = next(p for p in workdir.glob("source.*"))
+    audio_full = workdir / "audio_full.wav"
     try:
-        cut_audio(source, audio, start, end)
-        _run_ffmpeg("-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(source),
-                    "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-movflags", "+faststart", str(video))
+        info = await asyncio.to_thread(
+            _cut_media_clip,
+            source,
+            workdir,
+            start,
+            end,
+            audio_full=audio_full if audio_full.is_file() else None,
+        )
     except subprocess.CalledProcessError as exc:
         return JSONResponse({"error": f"Gagal memotong klip: {exc}"}, status_code=422)
 
-    return JSONResponse({
-        "audio_url": f"/sessions/{workdir.name}/{audio.name}",
-        "video_url": f"/sessions/{workdir.name}/{video.name}",
-        "start": start,
-        "end": end,
-    })
+    return JSONResponse(info)
 
 
 async def predict(request: Request) -> JSONResponse:
@@ -286,11 +873,15 @@ async def predict(request: Request) -> JSONResponse:
 routes = [
     Route("/", index),
     Route("/api/health", health),
+    Route("/api/session/start", session_start, methods=["POST"]),
+    Route("/api/session/{media_id}/chunk", session_chunk, methods=["POST"]),
+    Route("/api/session/{media_id}/process", session_process, methods=["POST"]),
+    Route("/api/session/{media_id}/finalize", session_finalize, methods=["POST"]),
     Route("/api/transcribe", transcribe, methods=["POST"]),
     Route("/api/clip", clip, methods=["POST"]),
     Route("/api/predict", predict, methods=["POST"]),
     Mount("/sessions", app=StaticFiles(directory=SESSION_ROOT), name="sessions"),
-    Mount("/static", app=StaticFiles(directory=STATIC_DIR), name="static"),
+    Mount("/static", app=StaticFiles(directory=STATIC_DIR, check_dir=False), name="static"),
 ]
 
 app = Starlette(routes=routes)
@@ -300,6 +891,6 @@ if __name__ == "__main__":
     import uvicorn
 
     print(f"Sesi media: {SESSION_ROOT}")
-    print(f"ASR: faster-whisper '{WHISPER_MODEL}' ({WHISPER_LANGUAGE})")
+    print(f"ASR: faster-whisper '{WHISPER_MODEL}' ({WHISPER_LANGUAGE}) | CUDA={_cuda_available()}")
     print(json.dumps(_health()["model"], ensure_ascii=False))
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "8765")))

@@ -1,7 +1,6 @@
-# Emotion Lens — UI rekam live
+# Emotion Lens — UI Studio Rekam Live
 
-UI desktop untuk alur rekam → transkrip → potong klip → prediksi emosi.
-Tampilan mengikuti konsep Figma "CineScope" (gelap, aksen sky `#6AA9FF`, panel kaca).
+UI desktop bergaya monitor studio untuk alur rekam → transkrip realtime → auto-clipping → prediksi emosi multimodal.
 
 - **Frontend:** Vite + JavaScript/CSS biasa (tanpa framework), `npm` sebagai pintu masuk.
 - **Backend:** Starlette + uvicorn (sudah ada di venv `dataset-maker`), `uv` mengunci versi Python.
@@ -47,8 +46,8 @@ Variabel lingkungan untuk backend:
 | Variabel | Default | Fungsi |
 |---|---|---|
 | `WHISPER_MODEL` | `large-v3-turbo` | Ukuran faster-whisper (`tiny`/`base`/`small`/`large-v3`/`large-v3-turbo`). Unduhan pertama ~75–300 MB. |
-| `WHISPER_VAD` | `1` | `0` mematikan potong-senyap Silero (pakai bila bisikan ikut terbuang). |
-| `WHISPER_LANGUAGE` | `en` | Bahasa transkrip (dataset berbahasa Inggris). |
+| `WHISPER_VAD` | `0` | `1` mengaktifkan Silero VAD; default `0` memakai *RMS silence gate* + *word timestamps* agar ucapan singkat tidak ikut terbuang. |
+| `WHISPER_LANGUAGE` | `en` | Bahasa awal transkrip (`en`/`id`/`auto`; juga bisa diubah langsung di UI). |
 | `PORT` | `8765` | Port server. |
 
 Default sudah `large-v3-turbo`; pakai `WHISPER_MODEL=small` untuk CPU lambat. Bila GPU +
@@ -70,17 +69,21 @@ dengan encoder lain, ubah `BACKBONES` di `predictor.py`.
 ```
 webapp/
 ├── index.html          # entry Vite
-├── src/main.js         # logika rekam, transkrip, klip, prediksi
-├── src/styles.css      # tema CineScope (glass)
+├── src/main.js         # logika monitor, streaming chunk, linimasa, waveform WAV, & prediksi
+├── src/styles.css      # tema graphite studio & palet 6 kelas emosi
 ├── vite.config.mjs     # base /static, proxy dev
 ├── package.json        # npm scripts + devDependencies
 ├── server.py           # API + penyaji hasil build
 ├── predictor.py        # ffmpeg + muat checkpoint fusi
-└── tests/test_media.py
+└── tests/
+    ├── test_media.py
+    └── test_realtime_asr.py
 ```
 
 ## Endpoint
 
-`GET /api/health` · `POST /api/transcribe` (multipart `media`) ·
+`GET /api/health` · `POST /api/session/start` ·
+`POST /api/session/{media_id}/chunk` · `POST /api/session/{media_id}/process` ·
+`POST /api/session/{media_id}/finalize` · `POST /api/transcribe` (multipart `media`) ·
 `POST /api/clip` (JSON `media_id,start,end`) ·
 `POST /api/predict` (JSON `media_id,start,end,text,enabled`)

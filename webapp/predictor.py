@@ -33,7 +33,8 @@ def _ffmpeg(*args: str) -> None:
 
 def cut_audio(media_path: Path, out_path: Path, start: float, end: float) -> Path:
     """Potong audio 16 kHz mono dari berkas rekaman."""
-    _ffmpeg("-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(media_path),
+    # Place -ss after -i so live/unfinalized WebM without Cues seeks accurately.
+    _ffmpeg("-i", str(media_path), "-ss", f"{start:.3f}", "-to", f"{end:.3f}",
             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(out_path))
     return out_path
 
@@ -43,7 +44,7 @@ def extract_frames(media_path: Path, out_dir: Path, start: float, end: float, *,
     out_dir.mkdir(parents=True, exist_ok=True)
     duration = max(0.1, end - start)
     fps = min(8.0, max(1.0, max_frames / duration))
-    _ffmpeg("-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(media_path),
+    _ffmpeg("-i", str(media_path), "-ss", f"{start:.3f}", "-to", f"{end:.3f}",
             "-vf", f"fps={fps:.2f},scale=224:224", "-q:v", "3", str(out_dir / "f_%04d.jpg"))
     frames = sorted(out_dir.glob("f_*.jpg"))
     if len(frames) <= max_frames:
