@@ -696,6 +696,48 @@ button, select, input { font: inherit; color: inherit; }
 .wave[data-state="empty"] .wave-canvas { cursor: default; }
 .wave-time { font-size: 11px; color: var(--muted); white-space: nowrap; }
 
+.deck-frames {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 14px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--inset);
+}
+.frames-head { display: flex; align-items: center; justify-content: space-between; }
+.frames-kicker { font-size: 10.5px; color: var(--muted); letter-spacing: 0.03em; }
+.frames-strip {
+  display: grid;
+  grid-template-columns: repeat(16, minmax(0, 1fr));
+  gap: 4px;
+}
+.frame-thumb {
+  position: relative;
+  display: block;
+  aspect-ratio: 1;
+  border-radius: 3px;
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  background: #000;
+}
+.frame-thumb:hover { border-color: var(--accent-line); }
+.frame-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.frame-thumb span {
+  position: absolute;
+  right: 2px;
+  bottom: 1px;
+  padding: 0 3px;
+  border-radius: 2px;
+  background: rgba(12, 12, 13, 0.78);
+  color: var(--muted);
+  font: 500 8.5px/1.3 var(--mono);
+  pointer-events: none;
+}
+@media (max-width: 1180px) {
+  .frames-strip { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+}
+
 /* Chip emosi (feed, deck) */
 .emo {
   display: inline-flex;

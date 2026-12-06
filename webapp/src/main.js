@@ -29,9 +29,10 @@ const ID_LIST = [
   "notice", "noticeText", "noticeAction",
   "camInfo", "optGrid", "optMirror", "viewfinder", "preview", "tally", "tallyText", "tallyTime",
   "camOverlay", "camOverlayKicker", "camOverlayTitle", "camOverlayText", "camRetry",
-  "transport", "recBtn", "recLabel", "reloadBtn", "timecode", "meter", "meterFill", "meterPeak", "micDb",
+  "transport", "recBtn", "recLabel", "reloadBtn", "uploadInput", "uploadBtn", "timecode", "meter", "meterFill", "meterPeak", "micDb",
   "tlState", "tlMeta", "tlRuler", "tlTrack", "tlClips", "tlDraft", "tlLive", "tlPlay",
   "deck", "clipVideo", "clipEmpty", "clipTag", "clipTime", "clipEmo", "clipDownload", "clipText",
+  "clipFramesWrap", "clipFramesMeta", "clipFrames",
   "wave", "wavePlay", "waveCanvas", "waveTime", "clipAudio",
   "feedMeta", "optFollow", "feedScroll", "feedEmpty", "feedList", "draftCard", "draftText", "draftTime", "srStatus",
   "modText", "modAudio", "modVisual", "predictBody", "modHint", "predictRun",
@@ -59,6 +60,7 @@ const state = {
   mime: "",
   recording: false,
   finalizing: false,
+  uploading: false,
   finalized: false,
   hasRun: false,
   startedAt: 0,
@@ -372,6 +374,7 @@ function resetSession() {
   state.processBusy = false;
   state.processPromise = null;
   state.fallback = false;
+  state.uploading = false;
   state.finalized = false;
   state.duration = 0;
   state.elapsedFinal = 0;
@@ -553,13 +556,18 @@ async function fallbackTranscribe() {
     fd.append("media", blob, "rekaman.webm");
     fd.append("language", els.langSelect.value);
     fd.append("model", els.modelSelect.value);
+    fd.append("autoclip", "1");
     const data = await api("/api/transcribe", { method: "POST", form: fd });
     state.mediaId = data.media_id ?? state.mediaId;
     state.duration = data.duration ?? state.duration;
     const segs = data.committed_segments ?? data.segments ?? [];
     state.segments = segs.map((s, i) => ({ ...s, id: s.id ?? `s${i}` }));
-    if (state.segments.length) setNotice("Mode fallback: klip dipotong saat segmen dipilih.", { tone: "info" });
-    else clearNotice();
+    if (!state.segments.length) clearNotice();
+    else {
+      clearNotice();
+      const first = state.segments.find((s) => s.clip) || state.segments[0];
+      if (first) selectSegment(first.id, { auto: false, predict: hasModel() });
+    }
   } catch (err) {
     setNotice("Transkripsi gagal: " + err.message);
   }
@@ -675,6 +683,19 @@ function showDeck(seg, clip, { loading = false, error = "" } = {}) {
   }
   els.wavePlay.disabled = !(ready && clip.audio_url);
   loadWave(ready ? clip : null);
+
+  const frames = ready && Array.isArray(clip.frames) ? clip.frames : [];
+  els.clipFramesWrap.hidden = !frames.length;
+  if (frames.length) {
+    els.clipFramesMeta.textContent = `Visual · ${frames.length}/16 frame wajah (224×224)`;
+    els.clipFrames.innerHTML = frames
+      .map(
+        (url, idx) => `<a class="frame-thumb" href="${esc(url)}" target="_blank" rel="noopener" title="Frame ${idx + 1}/${frames.length} (224×224)"><img src="${esc(url)}" alt="Frame ${idx + 1}" loading="lazy" /><span>${idx + 1}</span></a>`,
+      )
+      .join("");
+  } else {
+    els.clipFrames.innerHTML = "";
+  }
 }
 
 function renderDeckEmotion() {
@@ -1040,7 +1061,15 @@ async function runPredict(seg) {
   try {
     data = await api("/api/predict", {
       method: "POST",
-      json: { media_id: state.mediaId, start: seg.start, end: seg.end, text: seg.text, enabled },
+      json: {
+        media_id: state.mediaId,
+        start: seg.start,
+        end: seg.end,
+        text: seg.text,
+        audio_url: seg.clip?.audio_url ?? null,
+        frames: seg.clip?.frames ?? [],
+        enabled,
+      },
     });
   } catch (err) {
     data = err.data?.status ? err.data : { status: "error", error: err.message };
@@ -1245,12 +1274,13 @@ function renderStatus() {
 }
 
 function renderControls() {
-  const locked = state.recording || state.finalizing;
+  const locked = state.recording || state.finalizing || state.uploading;
   const ready = !!state.health;
   els.langSelect.disabled = locked || !ready;
   els.modelSelect.disabled = locked || !ready;
   els.reloadBtn.disabled = locked;
-  els.recBtn.disabled = state.finalizing || (state.camStatus !== "ok" && !state.recording);
+  els.uploadBtn.disabled = locked || !ready;
+  els.recBtn.disabled = state.finalizing || state.uploading || (state.camStatus !== "ok" && !state.recording);
   els.recBtn.dataset.state = state.recording ? "recording" : state.finalizing ? "busy" : "idle";
   els.recLabel.textContent = state.recording ? "Stop & Finalisasi" : state.finalizing ? "Memfinalisasi…" : "Mulai Rekam";
   els.transport.dataset.rec = String(state.recording);
@@ -1332,7 +1362,11 @@ function updateSeg(li, seg) {
   t.textContent = text || "(tanpa teks)";
   t.dataset.empty = String(!text);
   q(".seg-id").textContent = seg.id;
-  q(".seg-conf").textContent = typeof seg.avg_prob === "number" ? `ASR ${pct(seg.avg_prob)}` : "";
+  const fc = Array.isArray(seg.clip?.frames) ? seg.clip.frames.length : 0;
+  const modsText = seg.clip
+    ? fc > 0 ? `${fc}f · WAV` : "WAV"
+    : typeof seg.avg_prob === "number" ? `ASR ${pct(seg.avg_prob)}` : "";
+  q(".seg-conf").textContent = modsText;
   const emo = q(".emo");
   emo.hidden = !pred;
   if (pred) {
@@ -1396,6 +1430,8 @@ function renderFeed() {
   if (!empty.hidden) {
     if (state.recording) {
       empty.innerHTML = `<h3>Mendengarkan…</h3><p>Ucapan dipotong otomatis setiap ada jeda bicara dan muncul di sini sebagai klip.</p>`;
+    } else if (state.uploading) {
+      empty.innerHTML = `<h3>Memproses berkas</h3><p>Menjalankan transkripsi, memotong klip audio/video, dan mengekstrak 16 frame wajah…</p>`;
     } else if (state.finalizing) {
       empty.innerHTML = `<h3>Memfinalisasi</h3><p>Mengirim chunk terakhir dan menunggu transkrip akhir dari server.</p>`;
     } else if (state.finalized) {
@@ -1452,10 +1488,60 @@ function renderAll() {
 
 /* ───────── wiring ───────── */
 
+async function uploadMediaFile(file) {
+  if (!file || state.recording || state.finalizing || state.uploading) return;
+  resetSession();
+  state.hasRun = true;
+  state.uploading = true;
+  state.finalizing = true;
+  renderAll();
+  setNotice(`Memproses "${file.name}" (transkrip + potong klip + 16 frame wajah)…`, { tone: "info" });
+
+  try {
+    const fd = new FormData();
+    fd.append("media", file, file.name || "upload.mp4");
+    fd.append("language", els.langSelect.value);
+    fd.append("model", els.modelSelect.value);
+    fd.append("autoclip", "1");
+    const data = await api("/api/transcribe", { method: "POST", form: fd });
+    state.mediaId = data.media_id ?? null;
+    state.duration = data.duration ?? 0;
+    state.elapsedFinal = state.duration;
+    const segs = data.committed_segments ?? data.segments ?? [];
+    state.segments = segs.map((s, i) => ({ ...s, id: s.id ?? `s${i}` }));
+    state.finalizing = false;
+    state.uploading = false;
+    state.finalized = true;
+    clearNotice();
+    renderAll();
+    const first = state.segments.find((s) => s.clip) || state.segments[0];
+    if (first) {
+      announce(`Video selesai diproses: ${state.segments.length} klip.`);
+      await selectSegment(first.id, { auto: false, predict: hasModel() });
+    } else {
+      announce("Video selesai diproses, tetapi tidak ada ucapan terdeteksi.");
+    }
+  } catch (err) {
+    state.finalizing = false;
+    state.uploading = false;
+    state.finalized = true;
+    setNotice("Unggah video gagal: " + err.message);
+    renderAll();
+  }
+}
+
 els.recBtn.addEventListener("click", () => (state.recording ? stopRecording() : startRecording()));
 els.reloadBtn.addEventListener("click", () => {
   initDevices();
   loadHealth();
+});
+els.uploadBtn.addEventListener("click", () => {
+  if (!els.uploadBtn.disabled) els.uploadInput.click();
+});
+els.uploadInput.addEventListener("change", () => {
+  const file = els.uploadInput.files?.[0];
+  els.uploadInput.value = "";
+  if (file) uploadMediaFile(file);
 });
 els.camRetry.addEventListener("click", initDevices);
 

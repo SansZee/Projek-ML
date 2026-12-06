@@ -442,6 +442,19 @@ def _transcribe_with_cpu_fallback(
         raise
 
 
+def _has_video_stream(media_path: Path) -> bool:
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(media_path)],
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
+def _find_source(workdir: Path) -> Path | None:
+    return next(iter(sorted(workdir.glob("source.*"))), None)
+
+
 def _cut_media_clip(
     source: Path,
     workdir: Path,
@@ -451,23 +464,35 @@ def _cut_media_clip(
     audio_full: Path | None = None,
     prefix: str = "clip",
 ) -> dict[str, Any]:
-    """Potong pasangan berkas WAV + MP4 untuk rentang waktu tertentu dan kembalikan URL."""
+    """Potong pasangan WAV + MP4 + 16 frame crop wajah (224x224) per klip."""
     tag = f"{prefix}_{start:.2f}-{end:.2f}"
     audio = workdir / f"{tag}.wav"
     video = workdir / f"{tag}.mp4"
+    frames_dir = workdir / f"{tag}_frames"
     audio_src = audio_full if (audio_full is not None and audio_full.is_file()) else source
     if not audio.is_file() or audio.stat().st_size == 0:
         cut_audio(audio_src, audio, start, end)
-    if not video.is_file() or video.stat().st_size == 0:
+
+    has_video = video.is_file() and video.stat().st_size > 0
+    if not has_video and _has_video_stream(source):
         _run_ffmpeg(
             "-i", str(source),
             "-ss", f"{start:.3f}", "-to", f"{end:.3f}",
             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-movflags", "+faststart", str(video),
         )
+        has_video = video.is_file() and video.stat().st_size > 0
+
+    frame_paths: list[Path] = []
+    if has_video:
+        existing_frames = sorted(frames_dir.glob("f_*.jpg")) if frames_dir.is_dir() else []
+        frame_paths = existing_frames if existing_frames else extract_frames(video, frames_dir, 0.0, None, max_frames=16)
+
     return {
         "audio_url": f"/sessions/{workdir.name}/{audio.name}",
-        "video_url": f"/sessions/{workdir.name}/{video.name}",
+        "video_url": f"/sessions/{workdir.name}/{video.name}" if has_video else None,
+        "frames": [f"/sessions/{workdir.name}/{frames_dir.name}/{p.name}" for p in frame_paths],
+        "frame_count": len(frame_paths),
         "start": round(start, 2),
         "end": round(end, 2),
     }
@@ -759,15 +784,19 @@ async def transcribe(request: Request) -> JSONResponse:
     source = workdir / f"source{suffix}"
     source.write_bytes(await upload.read())
 
-    audio = workdir / "audio.wav"
-    try:
+    audio = workdir / "audio_full.wav"
+    asr_wav = workdir / "asr_clean.wav"
+
+    def _prepare_upload() -> tuple[float, Any]:
         _run_ffmpeg("-i", str(source), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio))
+        dur = _duration(audio)
+        samples, _ = _prepare_asr_wav(audio, asr_wav)
+        return dur, samples
+
+    try:
+        duration, raw_samples = await asyncio.to_thread(_prepare_upload)
     except subprocess.CalledProcessError as exc:
         return JSONResponse({"error": f"Audio tidak bisa dibaca: {exc}"}, status_code=422)
-
-    duration = _duration(audio)
-    asr_wav = workdir / "asr_clean.wav"
-    raw_samples, _ = _prepare_asr_wav(audio, asr_wav)
     try:
         utts = await asyncio.to_thread(
             _transcribe_with_cpu_fallback,
@@ -779,22 +808,44 @@ async def transcribe(request: Request) -> JSONResponse:
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"error": str(exc)}, status_code=503)
 
-    segments = [
-        {
-            "id": f"s{i}",
-            "start": u["start"],
-            "end": u["end"],
-            "text": u["text"],
-            "avg_prob": u.get("avg_prob"),
-        }
-        for i, u in enumerate(utts)
-    ]
+    autoclip = str(form.get("autoclip") or "").strip().lower() in ("1", "true", "yes")
+
+    def build_segments() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for i, u in enumerate(utts):
+            seg_id = f"s{i}"
+            seg: dict[str, Any] = {
+                "id": seg_id,
+                "start": u["start"],
+                "end": u["end"],
+                "text": u["text"],
+                "avg_prob": u.get("avg_prob"),
+            }
+            if autoclip:
+                c_start = max(0.0, float(u["start"]) - 0.15)
+                c_end = min(duration, float(u["end"]) + 0.15)
+                if c_end > c_start:
+                    seg["clipped"] = True
+                    seg["clip"] = _cut_media_clip(
+                        source,
+                        workdir,
+                        c_start,
+                        c_end,
+                        audio_full=audio,
+                        prefix=f"clip_{seg_id}",
+                    )
+            out.append(seg)
+        return out
+
+    segments = await asyncio.to_thread(build_segments)
 
     return JSONResponse({
         "media_id": media_id,
         "duration": round(duration, 2),
-        "audio_url": f"/sessions/{media_id}/audio.wav",
+        "audio_url": f"/sessions/{media_id}/{audio.name}",
         "segments": segments,
+        "committed_segments": segments,
+        "finalized": True,
         "asr_device": _asr_device or "cpu",
         "model": model_name,
     })
@@ -812,12 +863,16 @@ async def clip(request: Request) -> JSONResponse:
     if end <= start:
         return JSONResponse({"error": "Rentang klip tidak valid."}, status_code=400)
 
-    source = next(p for p in workdir.glob("source.*"))
+    source = _find_source(workdir)
     audio_full = workdir / "audio_full.wav"
+    if not audio_full.is_file():
+        audio_full = workdir / "audio.wav"
+    if source is None and not audio_full.is_file():
+        return JSONResponse({"error": "Berkas sumber rekaman tidak ditemukan."}, status_code=404)
     try:
         info = await asyncio.to_thread(
             _cut_media_clip,
-            source,
+            source or audio_full,
             workdir,
             start,
             end,
@@ -843,26 +898,49 @@ async def predict(request: Request) -> JSONResponse:
         return JSONResponse({"error": "Sesi rekaman tidak ditemukan."}, status_code=404)
 
     classes = _classes()
-    start = max(0.0, float(data["start"]))
-    end = float(data["end"])
+    start = max(0.0, float(data.get("start", 0.0)))
+    end = float(data.get("end", start))
     enabled = data.get("enabled") or {"text": True, "audio": True, "visual": True}
-    source = next(p for p in workdir.glob("source.*"))
 
-    audio_path = None
-    if enabled.get("audio", True):
-        audio_path = workdir / f"pred_{start:.2f}-{end:.2f}.wav"
-        cut_audio(source, audio_path, start, end)
-    frames: list[Path] = []
-    if enabled.get("visual", True):
-        frames = extract_frames(source, workdir / f"frames_{start:.2f}-{end:.2f}", start, end)
+    def _resolve_session_file(rel_url: Any) -> Path | None:
+        if not isinstance(rel_url, str) or not rel_url.startswith(f"/sessions/{workdir.name}/"):
+            return None
+        candidate = (SESSION_ROOT / rel_url.removeprefix("/sessions/")).resolve()
+        try:
+            candidate.relative_to(workdir.resolve())
+        except ValueError:
+            return None
+        return candidate if candidate.is_file() and candidate.stat().st_size > 0 else None
 
-    try:
-        result = _predictor.predict(
-            audio_path=audio_path,
-            frames=frames,
+    audio_path = _resolve_session_file(data.get("audio_url")) if enabled.get("audio", True) else None
+    raw_urls = data.get("frames") or []
+    frames = [p for p in (_resolve_session_file(u) for u in raw_urls) if p is not None] if enabled.get("visual", True) else []
+
+    need_audio = enabled.get("audio", True) and audio_path is None
+    need_visual = enabled.get("visual", True) and not frames
+    source = _find_source(workdir) if (need_audio or need_visual) else None
+    audio_full = workdir / "audio_full.wav"
+    audio_src = source or (audio_full if audio_full.is_file() else None)
+    if (need_audio and audio_src is None) or (need_visual and source is None):
+        return JSONResponse({"error": "Berkas sumber klip tidak ditemukan."}, status_code=404)
+
+    def _run_predict() -> dict[str, Any]:
+        cut_aud = audio_path
+        cut_frames = frames
+        if need_audio and audio_src is not None and end > start:
+            cut_aud = workdir / f"pred_{start:.2f}-{end:.2f}.wav"
+            cut_audio(audio_src, cut_aud, start, end)
+        if need_visual and source is not None and end > start and _has_video_stream(source):
+            cut_frames = extract_frames(source, workdir / f"frames_{start:.2f}-{end:.2f}", start, end)
+        return _predictor.predict(
+            audio_path=cut_aud,
+            frames=cut_frames,
             text=str(data.get("text") or ""),
             enabled=enabled,
         )
+
+    try:
+        result = await asyncio.to_thread(_run_predict)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"status": "error", "reason": f"{type(exc).__name__}: {exc}"}, status_code=500)
 

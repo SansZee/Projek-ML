@@ -153,5 +153,125 @@ def test_realtime_session_streaming_chunks_and_clipping(tmp_path: Path, monkeypa
             assert s["clipped"] is True
             mp4_name = Path(s["clip"]["video_url"]).name
             wav_name = Path(s["clip"]["audio_url"]).name
+            frames = s["clip"]["frames"]
+            assert len(frames) == 16
+            assert s["clip"]["frame_count"] == 16
             assert (tmp_path / media_id / mp4_name).stat().st_size > 1000
             assert (tmp_path / media_id / wav_name).stat().st_size > 1000
+            for f_url in frames:
+                fpath = tmp_path / f_url.removeprefix("/sessions/")
+                assert fpath.is_file() and fpath.stat().st_size > 200
+
+
+def test_transcribe_upload_autoclip(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(server, "SESSION_ROOT", tmp_path)
+    src_mp4 = tmp_path / "dialog.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24:duration=3",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=3",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(src_mp4),
+        ],
+        check=True,
+    )
+    monkeypatch.setattr(
+        server,
+        "_transcribe_with_cpu_fallback",
+        lambda *_a, **_k: [{"start": 0.3, "end": 2.4, "text": "Happy New Year!", "avg_prob": 0.96}],
+    )
+    with TestClient(server.app) as client:
+        with src_mp4.open("rb") as f:
+            res = client.post(
+                "/api/transcribe",
+                files={"media": ("dialog.mp4", f, "video/mp4")},
+                data={"language": "en", "model": "tiny.en", "autoclip": "1"},
+            )
+        assert res.status_code == 200
+        body = res.json()
+        assert len(body["committed_segments"]) == 1
+        seg = body["committed_segments"][0]
+        assert seg["clipped"] is True
+        assert seg["clip"]["frame_count"] == 16
+        assert len(seg["clip"]["frames"]) == 16
+
+
+def test_transcribe_audio_only_autoclip(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(server, "SESSION_ROOT", tmp_path)
+    src_wav = tmp_path / "voice.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=2",
+            "-c:a", "pcm_s16le", str(src_wav),
+        ],
+        check=True,
+    )
+    monkeypatch.setattr(
+        server,
+        "_transcribe_with_cpu_fallback",
+        lambda *_a, **_k: [{"start": 0.2, "end": 1.6, "text": "Audio only check.", "avg_prob": 0.91}],
+    )
+    with TestClient(server.app) as client:
+        with src_wav.open("rb") as f:
+            res = client.post(
+                "/api/transcribe",
+                files={"media": ("voice.wav", f, "audio/wav")},
+                data={"language": "en", "model": "tiny.en", "autoclip": "1"},
+            )
+        assert res.status_code == 200
+        seg = res.json()["committed_segments"][0]
+        assert seg["clipped"] is True
+        assert seg["clip"]["video_url"] is None
+        assert seg["clip"]["frames"] == []
+        assert seg["clip"]["frame_count"] == 0
+        wav_path = tmp_path / seg["clip"]["audio_url"].removeprefix("/sessions/")
+        assert wav_path.is_file() and wav_path.stat().st_size > 1000
+
+
+def test_clip_and_predict_missing_source_and_precut(tmp_path: Path, monkeypatch) -> None:
+    import predictor
+
+    monkeypatch.setattr(server, "SESSION_ROOT", tmp_path)
+    sess_dir = tmp_path / "empty123"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(
+        predictor,
+        "checkpoint_status",
+        lambda: {"ready": True, "reason": "", "checkpoint": "dummy.pt", "count": 1},
+    )
+    monkeypatch.setattr(
+        server._predictor,
+        "predict",
+        lambda **_k: {"status": "ok", "prediction": "netral", "confidence": 0.9, "probs": [0, 0, 0, 0, 1, 0]},
+    )
+
+    with TestClient(server.app) as client:
+        r_clip = client.post("/api/clip", json={"media_id": "empty123", "start": 0.0, "end": 1.0})
+        assert r_clip.status_code == 404
+
+        r_pred_missing = client.post(
+            "/api/predict",
+            json={"media_id": "empty123", "start": 0.0, "end": 1.0, "text": "halo"},
+        )
+        assert r_pred_missing.status_code == 404
+
+        precut_wav = sess_dir / "clip_s0.wav"
+        precut_wav.write_bytes(b"RIFF0000WAVE")
+        frame_dir = sess_dir / "clip_s0_frames"
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        precut_jpg = frame_dir / "f_0001.jpg"
+        precut_jpg.write_bytes(b"\xff\xd8\xff\xd9")
+
+        r_pred_precut = client.post(
+            "/api/predict",
+            json={
+                "media_id": "empty123",
+                "text": "halo",
+                "audio_url": "/sessions/empty123/clip_s0.wav",
+                "frames": ["/sessions/empty123/clip_s0_frames/f_0001.jpg"],
+            },
+        )
+        assert r_pred_precut.status_code == 200
+        assert r_pred_precut.json()["status"] == "ok"

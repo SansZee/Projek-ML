@@ -8,10 +8,18 @@ from __future__ import annotations
 
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+FACE_SIZE = 224
+MAX_CLIP_FRAMES = 16
+_FACE_MARGIN = 1.35
+_FACE_SMOOTH_ALPHA = 0.65
+_face_lock = threading.Lock()
+_face_detector_state: tuple[str, Any] | None = None
 
 APP_DIR = Path(__file__).resolve().parent
 REPO_ROOT = APP_DIR.parent
@@ -39,18 +47,211 @@ def cut_audio(media_path: Path, out_path: Path, start: float, end: float) -> Pat
     return out_path
 
 
-def extract_frames(media_path: Path, out_dir: Path, start: float, end: float, *, max_frames: int = 16) -> list[Path]:
-    """Ambil ``max_frames`` crop frame merata dari potongan video."""
+def _face_box(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    width: int,
+    height: int,
+    *,
+    margin: float = _FACE_MARGIN,
+) -> tuple[int, int, int, int]:
+    """Square crop box around a face bbox, padded by ``margin`` inside image bounds."""
+    width = max(2, int(width))
+    height = max(2, int(height))
+    cx = (float(x1) + float(x2)) / 2.0
+    cy = (float(y1) + float(y2)) / 2.0
+    side = max(float(x2) - float(x1), float(y2) - float(y1)) * float(margin)
+    side = max(8.0, min(side, float(min(width, height))))
+    left = max(0, min(int(round(cx - side / 2)), width - int(side)))
+    top = max(0, min(int(round(cy - side / 2)), height - int(side)))
+    return left, top, min(width, left + int(side)), min(height, top + int(side))
+
+
+def _center_box(width: int, height: int, *, fraction: float = 0.6) -> tuple[int, int, int, int]:
+    side = max(8.0, min(int(width), int(height)) * float(fraction))
+    left = int((width - side) / 2)
+    top = int((height - side) / 2)
+    return left, top, left + int(side), top + int(side)
+
+
+def _smooth_box(
+    previous: tuple[float, float, float, float] | None,
+    current: tuple[float, float, float, float],
+    *,
+    alpha: float = _FACE_SMOOTH_ALPHA,
+) -> tuple[float, float, float, float]:
+    if previous is None:
+        return current
+    w = min(1.0, max(0.0, float(alpha)))
+    return tuple(w * float(o) + (1.0 - w) * float(n) for o, n in zip(previous, current, strict=True))
+
+
+def _get_face_detector() -> tuple[str, Any]:
+    """Lazy-load cached RetinaFace detector, with OpenCV Haar cascade fallback."""
+    global _face_detector_state
+    if _face_detector_state is not None:
+        return _face_detector_state
+    with _face_lock:
+        if _face_detector_state is not None:
+            return _face_detector_state
+        det_onnx = Path.home() / ".insightface" / "models" / "buffalo_l" / "det_10g.onnx"
+        if det_onnx.is_file():
+            try:
+                from insightface.app import FaceAnalysis
+
+                app = FaceAnalysis(
+                    name="buffalo_l",
+                    allowed_modules=["detection"],
+                    providers=["CPUExecutionProvider"],
+                )
+                app.prepare(ctx_id=-1, det_size=(320, 320), det_thresh=0.45)
+                _face_detector_state = ("retinaface", app)
+                return _face_detector_state
+            except Exception:
+                pass
+        try:
+            import cv2
+
+            xml = Path(cv2.data.haarcascades) / "haarcascade_frontalface_alt2.xml"
+            if xml.is_file():
+                cascade = cv2.CascadeClassifier(str(xml))
+                if not cascade.empty():
+                    _face_detector_state = ("haar", cascade)
+                    return _face_detector_state
+        except Exception:
+            pass
+        _face_detector_state = ("none", None)
+        return _face_detector_state
+
+
+def _detect_primary_face(kind: str, detector: Any, bgr: np.ndarray) -> tuple[float, float, float, float] | None:
+    if kind == "retinaface":
+        faces = detector.get(bgr)
+        if not faces:
+            return None
+        best = max(
+            faces,
+            key=lambda f: max(1.0, float(f.bbox[2] - f.bbox[0]) * float(f.bbox[3] - f.bbox[1])) * float(getattr(f, "det_score", 1.0)),
+        )
+        x1, y1, x2, y2 = (float(v) for v in best.bbox)
+        return (x1, y1, x2, y2)
+    if kind == "haar":
+        import cv2
+
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        boxes = detector.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(40, 40))
+        if len(boxes) == 0:
+            return None
+        x, y, bw, bh = max(boxes, key=lambda b: int(b[2]) * int(b[3]))
+        return (float(x), float(y), float(x + bw), float(y + bh))
+    return None
+
+
+def _read_video_range(media_path: Path, start: float, end: float | None) -> list[np.ndarray]:
+    """Decode BGR frames for the clip; trim via ffmpeg when ``end`` is given."""
+    import cv2
+
+    def read_all(path: Path) -> list[np.ndarray]:
+        cap = cv2.VideoCapture(str(path))
+        if not cap.isOpened():
+            return []
+        out: list[np.ndarray] = []
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                out.append(frame)
+        finally:
+            cap.release()
+        return out
+
+    if end is None:
+        return read_all(media_path)
+
+    with tempfile.TemporaryDirectory(prefix="el_frames_") as tmp:
+        trimmed = Path(tmp) / "seg.mp4"
+        try:
+            _ffmpeg(
+                "-i",
+                str(media_path),
+                "-ss",
+                f"{max(0.0, float(start)):.3f}",
+                "-to",
+                f"{float(end):.3f}",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                str(trimmed),
+            )
+        except subprocess.CalledProcessError:
+            return []
+        return read_all(trimmed)
+
+
+def extract_frames(
+    media_path: Path,
+    out_dir: Path,
+    start: float = 0.0,
+    end: float | None = None,
+    *,
+    max_frames: int = MAX_CLIP_FRAMES,
+) -> list[Path]:
+    """Ambil tepat ``max_frames`` crop wajah ``224x224`` merata dari klip video."""
+    import cv2
+
     out_dir.mkdir(parents=True, exist_ok=True)
-    duration = max(0.1, end - start)
-    fps = min(8.0, max(1.0, max_frames / duration))
-    _ffmpeg("-i", str(media_path), "-ss", f"{start:.3f}", "-to", f"{end:.3f}",
-            "-vf", f"fps={fps:.2f},scale=224:224", "-q:v", "3", str(out_dir / "f_%04d.jpg"))
-    frames = sorted(out_dir.glob("f_*.jpg"))
-    if len(frames) <= max_frames:
-        return frames
-    idx = np.linspace(0, len(frames) - 1, max_frames).round().astype(int)
-    return [frames[int(i)] for i in idx]
+    for stale in out_dir.glob("f_*.jpg"):
+        stale.unlink()
+
+    raw_frames = _read_video_range(media_path, start, end)
+    if not raw_frames:
+        return []
+
+    target_frames = max(1, int(max_frames))
+    indices = np.linspace(0, len(raw_frames) - 1, num=target_frames, dtype=int)
+    kind, detector = _get_face_detector()
+
+    saved: list[Path] = []
+    prev_box: tuple[float, float, float, float] | None = None
+    last_raw_idx: int | None = None
+    last_resized: np.ndarray | None = None
+    for out_idx, raw_idx_val in enumerate(indices, start=1):
+        raw_idx = int(raw_idx_val)
+        if raw_idx == last_raw_idx and last_resized is not None:
+            resized = last_resized
+        else:
+            bgr = raw_frames[raw_idx]
+            h, w = bgr.shape[:2]
+            detected = _detect_primary_face(kind, detector, bgr)
+            if detected is not None:
+                raw_box = _face_box(*detected, w, h)
+                smoothed = _smooth_box(prev_box, tuple(float(v) for v in raw_box))
+                prev_box = smoothed
+                x1, y1, x2, y2 = (int(round(v)) for v in smoothed)
+            elif prev_box is not None:
+                x1, y1, x2, y2 = (int(round(v)) for v in prev_box)
+            else:
+                x1, y1, x2, y2 = _center_box(w, h)
+
+            x1 = max(0, min(x1, w - 2))
+            y1 = max(0, min(y1, h - 2))
+            x2 = max(x1 + 2, min(x2, w))
+            y2 = max(y1 + 2, min(y2, h))
+            crop = bgr[y1:y2, x1:x2]
+            resized = cv2.resize(crop, (FACE_SIZE, FACE_SIZE), interpolation=cv2.INTER_AREA)
+            last_raw_idx = raw_idx
+            last_resized = resized
+        out_path = out_dir / f"f_{out_idx:04d}.jpg"
+        cv2.imwrite(str(out_path), resized, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        saved.append(out_path)
+    return saved
 
 
 def checkpoint_status() -> dict[str, Any]:

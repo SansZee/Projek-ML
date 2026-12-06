@@ -94,6 +94,11 @@
                   <svg viewBox="0 0 16 16" class="ico" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5V5h-2.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
                   <span class="btn-label">Muat Ulang Perangkat</span>
                 </button>
+                <input type="file" id="uploadInput" accept="video/*,audio/*" hidden />
+                <button type="button" class="btn btn-ghost" id="uploadBtn" title="Unggah video/audio percakapan untuk transkripsi dan auto-clip" aria-label="Unggah video atau audio">
+                  <svg viewBox="0 0 16 16" class="ico" aria-hidden="true"><path d="M8 10.5V3m0 0L5 6m3-3 3 3M3 13h10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                  <span class="btn-label">Unggah Video</span>
+                </button>
                 <div class="tc" title="Timecode sesi (HH:MM:SS:FF, 30 fps)">
                   <span class="tc-k">TC</span>
                   <span class="tc-v" id="timecode">00:00:00:00</span>
@@ -157,6 +162,12 @@
                   <span class="wave-time" id="waveTime">00:00.0 / 00:00.0</span>
                 </div>
                 <audio id="clipAudio" preload="metadata"></audio>
+              </div>
+              <div class="deck-frames" id="clipFramesWrap" hidden>
+                <div class="frames-head">
+                  <span class="frames-kicker mono" id="clipFramesMeta">Visual · 0/16 frame wajah (224×224)</span>
+                </div>
+                <div class="frames-strip" id="clipFrames" aria-label="Crop frame wajah klip aktif"></div>
               </div>
             </section>
           </div>
