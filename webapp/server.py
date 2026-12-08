@@ -24,6 +24,7 @@ import threading
 import uuid
 import wave
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -39,10 +40,13 @@ REPO_ROOT = APP_DIR.parent
 TRAINING_ROOT = REPO_ROOT / "training"
 sys.path.insert(0, str(TRAINING_ROOT))
 
-from predictor import EmotionPredictor, cut_audio, extract_frames, new_workdir  # noqa: E402
+from predictor import EmotionPredictor, cut_audio, extract_frames  # noqa: E402
 
 STATIC_DIR = APP_DIR / "static"
-SESSION_ROOT = new_workdir()
+SESSION_ROOT = Path(os.environ.get("EMOTION_LENS_SESSIONS", str(APP_DIR / "sessions"))).resolve()
+SESSION_ROOT.mkdir(parents=True, exist_ok=True)
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_META_LOCK = threading.Lock()
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3-turbo")
 WHISPER_LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "en")
 # Silero VAD opsional; secara default memakai energy+word_timestamps agar ucapan singkat tidak terbuang.
@@ -607,7 +611,7 @@ def _process_live_session(session: LiveSession, *, final: bool = False) -> dict[
         if final:
             session.finalized = True
 
-        return {
+        result = {
             "media_id": session.media_id,
             "busy": False,
             "duration": round(total_dur, 2),
@@ -619,15 +623,59 @@ def _process_live_session(session: LiveSession, *, final: bool = False) -> dict[
             "asr_device": _asr_device or "cpu",
             "model": session.model_name,
         }
+        if final:
+            existing = _read_session_meta(session.workdir) or {}
+            _save_session_meta(
+                session.workdir,
+                {
+                    "media_id": session.media_id,
+                    "title": existing.get("title") or f"Rekaman Live ({datetime.now().strftime('%H:%M')})",
+                    "source": "live",
+                    "created_at": existing.get("created_at") or datetime.now(timezone.utc).isoformat(),
+                    "duration": result["duration"],
+                    "audio_url": result["audio_url"],
+                    "language": session.language,
+                    "model": session.model_name,
+                    "segments": result["committed_segments"],
+                    "preds": existing.get("preds") or {},
+                },
+            )
+        return result
     finally:
         session.proc_lock.release()
 
 
 def _session_dir(media_id: str) -> Path:
-    path = SESSION_ROOT / media_id
-    if not path.is_dir():
+    if not _SESSION_ID_RE.fullmatch(media_id):
+        raise FileNotFoundError(media_id)
+    root = SESSION_ROOT.resolve()
+    path = (root / media_id).resolve()
+    if path.parent != root or not path.is_dir():
         raise FileNotFoundError(media_id)
     return path
+
+
+def _session_meta_path(workdir: Path) -> Path:
+    return workdir / "session.json"
+
+
+def _read_session_meta(workdir: Path) -> dict[str, Any] | None:
+    meta_path = _session_meta_path(workdir)
+    if not meta_path.is_file():
+        return None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _save_session_meta(workdir: Path, data: dict[str, Any]) -> None:
+    meta_path = _session_meta_path(workdir)
+    tmp_path = workdir / f"session.{uuid.uuid4().hex[:6]}.tmp"
+    with _META_LOCK:
+        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, meta_path)
 
 
 def _duration(path: Path) -> float:
@@ -838,11 +886,26 @@ async def transcribe(request: Request) -> JSONResponse:
         return out
 
     segments = await asyncio.to_thread(build_segments)
+    title = Path(getattr(upload, "filename", "") or "Video Unggahan").name
+    meta_payload = {
+        "media_id": media_id,
+        "title": title,
+        "source": "upload",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "duration": round(duration, 2),
+        "audio_url": f"/sessions/{media_id}/{audio.name}",
+        "language": language,
+        "model": model_name,
+        "segments": segments,
+        "preds": {},
+    }
+    _save_session_meta(workdir, meta_payload)
 
     return JSONResponse({
         "media_id": media_id,
-        "duration": round(duration, 2),
-        "audio_url": f"/sessions/{media_id}/{audio.name}",
+        "title": title,
+        "duration": meta_payload["duration"],
+        "audio_url": meta_payload["audio_url"],
         "segments": segments,
         "committed_segments": segments,
         "finalized": True,
@@ -945,12 +1008,76 @@ async def predict(request: Request) -> JSONResponse:
         return JSONResponse({"status": "error", "reason": f"{type(exc).__name__}: {exc}"}, status_code=500)
 
     result.setdefault("classes", classes)
+    seg_id = str(data.get("seg_id") or "").strip()
+    if result.get("status") == "ok" and seg_id:
+        meta = _read_session_meta(workdir)
+        if meta is not None:
+            preds = dict(meta.get("preds") or {})
+            preds[seg_id] = {**result, "enabled": enabled}
+            meta["preds"] = preds
+            _save_session_meta(workdir, meta)
     return JSONResponse(result)
+
+
+async def list_sessions(_: Request) -> JSONResponse:
+    items: list[tuple[tuple[str, float], dict[str, Any]]] = []
+    if SESSION_ROOT.is_dir():
+        for entry in SESSION_ROOT.iterdir():
+            if not entry.is_dir():
+                continue
+            meta = _read_session_meta(entry)
+            if meta is None:
+                continue
+            segs = meta.get("segments") or []
+            preds = meta.get("preds") or {}
+            mtime = _session_meta_path(entry).stat().st_mtime
+            created_at = str(meta.get("created_at") or "")
+            items.append((
+                (created_at, mtime),
+                {
+                    "media_id": str(meta.get("media_id") or entry.name),
+                    "title": str(meta.get("title") or entry.name),
+                    "source": str(meta.get("source") or "upload"),
+                    "created_at": created_at,
+                    "duration": float(meta.get("duration") or 0.0),
+                    "segment_count": len(segs),
+                    "pred_count": len(preds),
+                },
+            ))
+    items.sort(key=lambda pair: pair[0], reverse=True)
+    return JSONResponse({"sessions": [pair[1] for pair in items]})
+
+
+async def get_session(request: Request) -> JSONResponse:
+    media_id = str(request.path_params["media_id"])
+    try:
+        workdir = _session_dir(media_id)
+    except FileNotFoundError:
+        return JSONResponse({"error": "Sesi rekaman tidak ditemukan."}, status_code=404)
+    meta = _read_session_meta(workdir)
+    if meta is None:
+        return JSONResponse({"error": "Metadata sesi belum tersedia."}, status_code=404)
+    return JSONResponse(meta)
+
+
+async def delete_session(request: Request) -> JSONResponse:
+    media_id = str(request.path_params["media_id"])
+    try:
+        workdir = _session_dir(media_id)
+    except FileNotFoundError:
+        return JSONResponse({"error": "Sesi rekaman tidak ditemukan."}, status_code=404)
+    with _sessions_lock:
+        _sessions.pop(media_id, None)
+    shutil.rmtree(workdir, ignore_errors=True)
+    return JSONResponse({"deleted": media_id})
 
 
 routes = [
     Route("/", index),
     Route("/api/health", health),
+    Route("/api/sessions", list_sessions),
+    Route("/api/sessions/{media_id}", get_session),
+    Route("/api/sessions/{media_id}", delete_session, methods=["DELETE"]),
     Route("/api/session/start", session_start, methods=["POST"]),
     Route("/api/session/{media_id}/chunk", session_chunk, methods=["POST"]),
     Route("/api/session/{media_id}/process", session_process, methods=["POST"]),

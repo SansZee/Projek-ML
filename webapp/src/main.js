@@ -34,7 +34,7 @@ const ID_LIST = [
   "deck", "clipVideo", "clipEmpty", "clipTag", "clipTime", "clipEmo", "clipDownload", "clipText",
   "clipFramesWrap", "clipFramesMeta", "clipFrames",
   "wave", "wavePlay", "waveCanvas", "waveTime", "clipAudio",
-  "feedMeta", "optFollow", "feedScroll", "feedEmpty", "feedList", "draftCard", "draftText", "draftTime", "srStatus",
+  "feedMeta", "optFollow", "sessionBar", "sessionSelect", "deleteSessionBtn", "feedScroll", "feedEmpty", "feedList", "draftCard", "draftText", "draftTime", "srStatus",
   "modText", "modAudio", "modVisual", "predictBody", "modHint", "predictRun",
 ];
 const els = Object.fromEntries(ID_LIST.map((id) => [id, document.getElementById(id)]));
@@ -90,11 +90,13 @@ const state = {
   mirror: true,
   grid: false,
 
-  // prediksi
+  // prediksi & riwayat
   enabled: { text: true, audio: true, visual: true },
   pred: { kind: "idle" },
   predToken: 0,
   preds: new Map(), // segId -> { label, conf }
+  predCache: new Map(), // segId -> { parsed, enabled }
+  sessions: [],
 };
 
 /* ───────── util ───────── */
@@ -385,6 +387,7 @@ function resetSession() {
   state.predToken++;
   state.pred = { kind: "idle" };
   state.preds.clear();
+  state.predCache.clear();
   els.feedList.querySelectorAll("li.seg").forEach((li) => li.remove());
   clearDeck();
 }
@@ -530,6 +533,7 @@ async function stopRecording() {
       }
       applyProcess(data, { final: true });
       ok = true;
+      await loadSessions();
     } catch (err) {
       setNotice("Finalisasi sesi gagal (" + err.message + "). Mencoba transkripsi file penuh…", { tone: "info" });
     }
@@ -565,6 +569,7 @@ async function fallbackTranscribe() {
     if (!state.segments.length) clearNotice();
     else {
       clearNotice();
+      await loadSessions();
       const first = state.segments.find((s) => s.clip) || state.segments[0];
       if (first) selectSegment(first.id, { auto: false, predict: hasModel() });
     }
@@ -612,7 +617,13 @@ async function selectSegment(id, { auto = false, predict = !auto } = {}) {
   if (!seg) return;
   const token = ++state.selectToken;
   state.selectedId = id;
-  if (state.pred.segId !== id) {
+  const cached = state.predCache.get(id);
+  const enabledMatch =
+    cached && MOD_KEYS.every((k) => Boolean(cached.enabled?.[k]) === Boolean(state.enabled[k]));
+  if (enabledMatch) {
+    state.predToken++;
+    state.pred = { kind: "ok", segId: id, parsed: cached.parsed, enabled: cached.enabled };
+  } else if (state.pred.segId !== id) {
     state.predToken++;
     state.pred = { kind: "idle" };
   }
@@ -640,7 +651,7 @@ async function selectSegment(id, { auto = false, predict = !auto } = {}) {
     const media = seg.clip.video_url ? els.clipVideo : seg.clip.audio_url ? els.clipAudio : null;
     media?.play().catch(() => {});
   }
-  if (predict && hasModel()) runPredict(seg);
+  if (predict && hasModel() && !enabledMatch) runPredict(seg);
   else renderPredict();
 }
 
@@ -1063,6 +1074,7 @@ async function runPredict(seg) {
       method: "POST",
       json: {
         media_id: state.mediaId,
+        seg_id: seg.id,
         start: seg.start,
         end: seg.end,
         text: seg.text,
@@ -1080,6 +1092,7 @@ async function runPredict(seg) {
     const parsed = parseResult(data.result ?? data);
     state.pred = { kind: "ok", segId: seg.id, parsed, enabled };
     state.preds.set(seg.id, { label: parsed.label, conf: parsed.conf });
+    state.predCache.set(seg.id, { parsed, enabled });
     announce(`Prediksi klip ${seg.id}: ${parsed.label}${parsed.conf != null ? `, ${pct(parsed.conf)}` : ""}.`);
     renderFeed();
     renderTimeline();
@@ -1280,6 +1293,8 @@ function renderControls() {
   els.modelSelect.disabled = locked || !ready;
   els.reloadBtn.disabled = locked;
   els.uploadBtn.disabled = locked || !ready;
+  els.sessionSelect.disabled = locked || !ready || state.sessions.length === 0;
+  els.deleteSessionBtn.disabled = locked || !ready || !state.mediaId;
   els.recBtn.disabled = state.finalizing || state.uploading || (state.camStatus !== "ok" && !state.recording);
   els.recBtn.dataset.state = state.recording ? "recording" : state.finalizing ? "busy" : "idle";
   els.recLabel.textContent = state.recording ? "Stop & Finalisasi" : state.finalizing ? "Memfinalisasi…" : "Mulai Rekam";
@@ -1488,6 +1503,92 @@ function renderAll() {
 
 /* ───────── wiring ───────── */
 
+async function loadSessions({ autoOpen = false } = {}) {
+  try {
+    const res = await api("/api/sessions");
+    state.sessions = Array.isArray(res.sessions) ? res.sessions : [];
+  } catch {
+    state.sessions = [];
+  }
+  renderSessions();
+  renderControls();
+  if (autoOpen && !state.hasRun && !state.recording && state.sessions.length > 0) {
+    await openSavedSession(state.sessions[0].media_id);
+  }
+}
+
+function renderSessions() {
+  const list = state.sessions;
+  els.sessionBar.hidden = list.length === 0;
+  if (!list.length) {
+    els.sessionSelect.innerHTML = "";
+    return;
+  }
+  const hasActive = list.some((s) => s.media_id === state.mediaId);
+  const opts = [];
+  if (!hasActive) {
+    opts.push(`<option value="" selected>${state.mediaId ? `Sesi aktif (${esc(state.mediaId)})` : "Pilih video tersimpan…"}</option>`);
+  }
+  for (const it of list) {
+    const kind = it.source === "live" ? "Live" : "Video";
+    const label = `${kind} · ${it.title} · ${it.segment_count} klip · ${fmt(it.duration)}`;
+    const sel = it.media_id === state.mediaId ? " selected" : "";
+    opts.push(`<option value="${esc(it.media_id)}"${sel}>${esc(label)}</option>`);
+  }
+  els.sessionSelect.innerHTML = opts.join("");
+}
+
+async function openSavedSession(mediaId) {
+  if (!mediaId || state.recording || state.finalizing || state.uploading) return;
+  try {
+    const s = await api(`/api/sessions/${encodeURIComponent(mediaId)}`);
+    resetSession();
+    state.hasRun = true;
+    state.mediaId = s.media_id ?? mediaId;
+    state.duration = s.duration ?? 0;
+    state.elapsedFinal = state.duration;
+    state.finalized = true;
+    const segs = Array.isArray(s.segments) ? s.segments : [];
+    state.segments = segs.map((seg, i) => ({ ...seg, id: seg.id ?? `s${i}` }));
+    const savedPreds = s.preds && typeof s.preds === "object" ? s.preds : {};
+    for (const [segId, raw] of Object.entries(savedPreds)) {
+      if (!raw || raw.status !== "ok") continue;
+      const parsed = parseResult(raw);
+      const en = raw.enabled && typeof raw.enabled === "object" ? raw.enabled : { text: true, audio: true, visual: true };
+      state.preds.set(segId, { label: parsed.label, conf: parsed.conf });
+      state.predCache.set(segId, { parsed, enabled: en });
+    }
+    clearNotice();
+    renderSessions();
+    renderAll();
+    const first = state.segments.find((seg) => seg.clip) || state.segments[0];
+    if (first) {
+      await selectSegment(first.id, { auto: true, predict: !state.predCache.has(first.id) && hasModel() });
+    }
+  } catch (err) {
+    setNotice("Gagal membuka riwayat video: " + err.message);
+  }
+}
+
+async function deleteCurrentSession() {
+  const id = state.mediaId;
+  if (!id || state.recording || state.finalizing || state.uploading) return;
+  try {
+    await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+    state.sessions = state.sessions.filter((s) => s.media_id !== id);
+    resetSession();
+    if (state.sessions.length > 0) {
+      await openSavedSession(state.sessions[0].media_id);
+    } else {
+      state.hasRun = false;
+      renderSessions();
+      renderAll();
+    }
+  } catch (err) {
+    setNotice("Gagal menghapus sesi: " + err.message);
+  }
+}
+
 async function uploadMediaFile(file) {
   if (!file || state.recording || state.finalizing || state.uploading) return;
   resetSession();
@@ -1513,6 +1614,7 @@ async function uploadMediaFile(file) {
     state.uploading = false;
     state.finalized = true;
     clearNotice();
+    await loadSessions();
     renderAll();
     const first = state.segments.find((s) => s.clip) || state.segments[0];
     if (first) {
@@ -1543,6 +1645,11 @@ els.uploadInput.addEventListener("change", () => {
   els.uploadInput.value = "";
   if (file) uploadMediaFile(file);
 });
+els.sessionSelect.addEventListener("change", () => {
+  const id = els.sessionSelect.value;
+  if (id && id !== state.mediaId) openSavedSession(id);
+});
+els.deleteSessionBtn.addEventListener("click", deleteCurrentSession);
 els.camRetry.addEventListener("click", initDevices);
 
 function bindToggle(btn, key, after) {
@@ -1587,6 +1694,7 @@ async function boot() {
   requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove("is-booting")));
   initDevices();
   await loadHealth();
+  await loadSessions({ autoOpen: true });
 }
 
 boot();

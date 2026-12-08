@@ -275,3 +275,76 @@ def test_clip_and_predict_missing_source_and_precut(tmp_path: Path, monkeypatch)
         )
         assert r_pred_precut.status_code == 200
         assert r_pred_precut.json()["status"] == "ok"
+
+
+def test_session_persistence_list_get_delete_and_preds(tmp_path: Path, monkeypatch) -> None:
+    import predictor
+
+    monkeypatch.setattr(server, "SESSION_ROOT", tmp_path)
+    src_wav = tmp_path / "clip.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=2",
+            "-c:a", "pcm_s16le", str(src_wav),
+        ],
+        check=True,
+    )
+    monkeypatch.setattr(
+        server,
+        "_transcribe_with_cpu_fallback",
+        lambda *_a, **_k: [{"start": 0.2, "end": 1.6, "text": "Saved clip.", "avg_prob": 0.94}],
+    )
+    monkeypatch.setattr(
+        predictor,
+        "checkpoint_status",
+        lambda: {"ready": True, "reason": "", "checkpoint": "dummy.pt", "count": 1},
+    )
+    monkeypatch.setattr(
+        server._predictor,
+        "predict",
+        lambda **_k: {"status": "ok", "prediction": "senang", "confidence": 0.88, "probs": [0.88, 0.02, 0.02, 0.02, 0.03, 0.03]},
+    )
+
+    with TestClient(server.app) as client:
+        with src_wav.open("rb") as f:
+            r1 = client.post("/api/transcribe", files={"media": ("vid1.wav", f, "audio/wav")}, data={"autoclip": "1"})
+        with src_wav.open("rb") as f:
+            r2 = client.post("/api/transcribe", files={"media": ("vid2.wav", f, "audio/wav")}, data={"autoclip": "1"})
+        assert r1.status_code == 200 and r2.status_code == 200
+        id1, id2 = r1.json()["media_id"], r2.json()["media_id"]
+        seg1 = r1.json()["committed_segments"][0]
+
+        rp = client.post(
+            "/api/predict",
+            json={
+                "media_id": id1,
+                "seg_id": seg1["id"],
+                "start": seg1["start"],
+                "end": seg1["end"],
+                "text": seg1["text"],
+                "audio_url": seg1["clip"]["audio_url"],
+                "frames": [],
+                "enabled": {"text": True, "audio": True, "visual": False},
+            },
+        )
+        assert rp.status_code == 200 and rp.json()["status"] == "ok"
+
+        ls = client.get("/api/sessions")
+        assert ls.status_code == 200
+        sessions = ls.json()["sessions"]
+        assert [s["media_id"] for s in sessions] == [id2, id1]
+        assert sessions[1]["title"] == "vid1.wav"
+        assert sessions[1]["pred_count"] == 1
+
+        detail = client.get(f"/api/sessions/{id1}")
+        assert detail.status_code == 200
+        assert detail.json()["preds"]["s0"]["prediction"] == "senang"
+
+        bad = client.get("/api/sessions/nonexistent_id")
+        assert bad.status_code == 404
+
+        dl = client.delete(f"/api/sessions/{id1}")
+        assert dl.status_code == 200
+        assert not (tmp_path / id1).exists()
+        assert [s["media_id"] for s in client.get("/api/sessions").json()["sessions"]] == [id2]

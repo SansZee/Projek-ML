@@ -182,6 +182,13 @@
               <span class="spacer"></span>
               <button type="button" class="tog" id="optFollow" aria-pressed="true" title="Tampilkan klip terbaru otomatis di deck saat merekam">Ikuti klip baru</button>
             </header>
+            <div class="session-bar" id="sessionBar" hidden>
+              <label class="sel sel-history">
+                <span>Riwayat</span>
+                <select id="sessionSelect" aria-label="Pilih video atau sesi tersimpan"></select>
+              </label>
+              <button type="button" class="btn btn-sm btn-ghost" id="deleteSessionBtn" title="Hapus video tersimpan ini" aria-label="Hapus sesi terpilih">Hapus</button>
+            </div>
             <div class="feed-scroll" id="feedScroll">
               <div class="feed-empty" id="feedEmpty"></div>
               <ul class="feed-list" id="feedList" aria-label="Daftar ucapan terpotong">
