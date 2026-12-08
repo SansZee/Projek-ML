@@ -55,14 +55,17 @@ libcuBLAS lengkap, model besar tetap jalan; tanpa CUDA server otomatis jatuh ke 
 
 ## Prediksi emosi
 
-Panel prediksi butuh checkpoint fusi di `training/runs/checkpoints/*.pt`
-(keluaran `training/train_experiments.py`). Tanpa checkpoint, UI tetap bisa merekam,
-transkrip, dan memotong klip; panel prediksi menampilkan alasan kekurangan tersebut,
+Panel prediksi membaca `training/runs/checkpoints/BEST_FUSION.json` (atau `FUS_F5_gated.pt`,
+bisa di-override lewat `FUSION_CHECKPOINT`). Tanpa checkpoint atau paket inferensi
+(`torch`, `torchaudio`, `transformers`, `open-clip-torch`, `soundfile`), UI tetap bisa
+merekam, transkrip, dan memotong klip; panel prediksi menampilkan alasan kekurangan tersebut,
 bukan angka palsu.
 
-Encoder yang dipakai mengikuti jalur "hemat" di `training/app_streamlit.py`:
-`text_deberta_base`, `audio_wavlm_base`, `visual_emotieff_b0`. Bila checkpoint dilatih
-dengan encoder lain, ubah `BACKBONES` di `predictor.py`.
+Checkpoint `FUS_F5_gated.pt` (`kind: F5_gated`) memakai 3 encoder beku:
+`V1_clip` (`openclip` `ViT-B-16` / `openai`, 16 frame wajah `224x224`),
+`A1_wavlm` (`microsoft/wavlm-base-plus`), dan `T3_bert6l` (`google/bert_uncased_L-6_H-768_A-12`).
+Script `npm start` / `npm test` memakai `uv run --no-sync` agar paket tambahan di `.venv`
+(seperti `torch` CUDA dan `onnxruntime-gpu`) tidak tertimpa saat server dijalankan.
 
 ## Struktur
 

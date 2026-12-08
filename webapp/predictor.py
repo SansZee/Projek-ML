@@ -1,11 +1,14 @@
 """Prediksi emosi multimodal dari media mentah (audio/video/teks) hasil rekaman live.
 
-Semua import berat (torch/transformers/timm) dilakukan lazy supaya server UI tetap
-bisa jalan walau environment model belum siap; pemanggil cukup membaca ``status``.
+Semua import berat (torch/transformers/open_clip/soundfile) dilakukan lazy supaya
+server UI tetap bisa jalan walau environment model belum siap; pemanggil cukup
+membaca ``checkpoint_status()``.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 import tempfile
 import threading
@@ -18,6 +21,10 @@ FACE_SIZE = 224
 MAX_CLIP_FRAMES = 16
 _FACE_MARGIN = 1.35
 _FACE_SMOOTH_ALPHA = 0.65
+_CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
+_CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
+_MOD_TO_WEB = {"V": "visual", "A": "audio", "T": "text"}
+_WEB_TO_MOD = {v: k for k, v in _MOD_TO_WEB.items()}
 _face_lock = threading.Lock()
 _face_detector_state: tuple[str, Any] | None = None
 
@@ -26,13 +33,7 @@ REPO_ROOT = APP_DIR.parent
 TRAINING_ROOT = REPO_ROOT / "training"
 CHECKPOINT_DIR = TRAINING_ROOT / "runs" / "checkpoints"
 
-# Encoder yang dipakai checkpoint "hemat" di app_streamlit.py.
-BACKBONES = {
-    "text": "text_deberta_base",
-    "audio": "audio_wavlm_base",
-    "visual": "visual_emotieff_b0",
-}
-FUSION_ARCHS = {"early", "late", "gated_cross_attn", "mult"}
+FUSION_KINDS = {"F1_early", "F2_late", "F3_wlate", "F4_xattn", "F5_gated"}
 
 
 def _ffmpeg(*args: str) -> None:
@@ -254,73 +255,304 @@ def extract_frames(
     return saved
 
 
-def checkpoint_status() -> dict[str, Any]:
-    """Cek ketersediaan bobot tanpa memuat torch."""
+def _resolve_checkpoint_path() -> tuple[Path | None, int]:
+    """Pilih checkpoint terbaik: env override -> BEST_FUSION.json -> FUS_F5_gated.pt -> terbaru."""
+    override = os.environ.get("FUSION_CHECKPOINT", "").strip()
+    if override:
+        cand = Path(override)
+        if cand.is_file():
+            return cand, 1
+        return None, 0
     if not CHECKPOINT_DIR.is_dir():
-        return {"ready": False, "reason": f"Folder checkpoint belum ada: {CHECKPOINT_DIR.relative_to(TRAINING_ROOT.parent)}"}
+        return None, 0
     checkpoints = sorted(CHECKPOINT_DIR.glob("*.pt"))
     if not checkpoints:
-        return {"ready": False, "reason": "Belum ada checkpoint fusi di runs/checkpoints/. Jalankan training dulu."}
+        return None, 0
+    best_json = CHECKPOINT_DIR / "BEST_FUSION.json"
+    if best_json.is_file():
+        try:
+            meta = json.loads(best_json.read_text(encoding="utf-8"))
+            target = CHECKPOINT_DIR / str(meta.get("file", ""))
+            if target.is_file():
+                return target, len(checkpoints)
+        except Exception:  # noqa: BLE001
+            pass
+    f5 = CHECKPOINT_DIR / "FUS_F5_gated.pt"
+    if f5.is_file():
+        return f5, len(checkpoints)
+    return checkpoints[-1], len(checkpoints)
+
+
+def checkpoint_status() -> dict[str, Any]:
+    """Cek ketersediaan bobot dan dependency inferensi."""
+    override = os.environ.get("FUSION_CHECKPOINT", "").strip()
+    if not override and not CHECKPOINT_DIR.is_dir():
+        return {"ready": False, "reason": f"Folder checkpoint belum ada: {CHECKPOINT_DIR.relative_to(TRAINING_ROOT.parent)}"}
+    chosen, count = _resolve_checkpoint_path()
+    if chosen is None:
+        return {"ready": False, "reason": "Belum ada checkpoint fusi di training/runs/checkpoints/. Letakkan FUS_F5_gated.pt dulu."}
     try:
         import torch  # noqa: F401
     except Exception as exc:  # noqa: BLE001 - alasan ditampilkan ke pengguna
         return {"ready": False, "reason": f"PyTorch belum terpasang di environment ini ({type(exc).__name__})."}
     try:
-        import timm  # noqa: F401
+        import open_clip  # noqa: F401
+        import soundfile  # noqa: F401
         import transformers  # noqa: F401
     except Exception as exc:  # noqa: BLE001
         return {"ready": False, "reason": f"Dependency model belum lengkap ({type(exc).__name__})."}
-    return {"ready": True, "reason": "", "checkpoint": checkpoints[-1].name, "count": len(checkpoints)}
+    return {"ready": True, "reason": "", "checkpoint": chosen.name, "path": str(chosen), "count": count}
+
+
+def _build_fusion_network(payload: dict[str, Any], num_classes: int) -> Any:
+    """Bangun modul Fusion identik dengan skrip ``run_fusion`` (c06_core.py)."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class ModProj(nn.Module):
+        def __init__(self, din: int, d: int, drop: float, pool: str = "mean") -> None:
+            super().__init__()
+            self.pool = pool
+            if pool == "attn":
+                self.att = nn.Linear(din, 1)
+            self.net = nn.Sequential(
+                nn.LayerNorm(din),
+                nn.Dropout(drop),
+                nn.Linear(din, d),
+                nn.GELU(),
+                nn.Dropout(drop),
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if x.dim() == 3:
+                if self.pool == "attn":
+                    x = (torch.softmax(self.att(x), 1) * x).sum(1)
+                else:
+                    x = x.mean(1)
+            return self.net(x)
+
+    class Fusion(nn.Module):
+        def __init__(self, kind: str, mods: list[str], dims: dict[str, int], hp: dict[str, Any]) -> None:
+            super().__init__()
+            self.kind = kind
+            self.mods = list(mods)
+            d = int(hp["d"])
+            drop = float(hp.get("drop", 0.0))
+            k = len(self.mods)
+            self.proj = nn.ModuleDict(
+                {m: ModProj(int(dims[m]), d, drop, str(hp.get("pool", "mean")) if m == "V" else "mean") for m in self.mods}
+            )
+            if kind == "F1_early":
+                self.head = nn.Sequential(nn.Linear(k * d, d), nn.GELU(), nn.Dropout(drop), nn.Linear(d, num_classes))
+            elif kind in ("F2_late", "F3_wlate"):
+                self.heads = nn.ModuleDict({m: nn.Linear(d, num_classes) for m in self.mods})
+                if kind == "F3_wlate":
+                    self.wlogit = nn.Parameter(torch.zeros(k))
+            elif kind == "F4_xattn":
+                self.modemb = nn.Parameter(torch.randn(k, d) * 0.02)
+                layer = nn.TransformerEncoderLayer(
+                    d,
+                    int(hp.get("heads", 4)),
+                    dim_feedforward=d * int(hp.get("ff", 2)),
+                    dropout=drop,
+                    batch_first=True,
+                    norm_first=True,
+                    activation="gelu",
+                )
+                self.enc = nn.TransformerEncoder(layer, int(hp.get("layers", 1)), enable_nested_tensor=False)
+                self.norm = nn.LayerNorm(d)
+                self.head = nn.Linear(k * d, num_classes)
+            elif kind == "F5_gated":
+                self.gate = nn.Linear(k * d, k * d)
+                self.head = nn.Sequential(nn.Dropout(drop), nn.Linear(d, num_classes))
+            else:
+                raise ValueError(f"Arsitektur fusion tidak dikenal: {kind}")
+
+        def forward_with_details(self, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, Any]]:
+            z = [self.proj[m](batch[m]) for m in self.mods]
+            bsz = z[0].shape[0]
+            k = len(z)
+            if self.kind == "F1_early":
+                lg = self.head(torch.cat(z, -1))
+                return F.log_softmax(lg, -1), {}
+            if self.kind in ("F2_late", "F3_wlate"):
+                lgs = [self.heads[m](zi) for m, zi in zip(self.mods, z)]
+                probs = torch.stack([F.softmax(lg, -1) for lg in lgs], 1)
+                w = (
+                    torch.softmax(self.wlogit, 0).view(1, k, 1)
+                    if self.kind == "F3_wlate"
+                    else torch.full((1, k, 1), 1.0 / k, device=probs.device)
+                )
+                logp = torch.log((probs * w).sum(1).clamp_min(1e-8))
+                return logp, {
+                    "weights": {m: w[0, i, 0] for i, m in enumerate(self.mods)},
+                    "per_mod_logits": {m: lg for m, lg in zip(self.mods, lgs)},
+                }
+            if self.kind == "F4_xattn":
+                tok = self.norm(self.enc(torch.stack(z, 1) + self.modemb))
+                lg = self.head(tok.flatten(1))
+                return F.log_softmax(lg, -1), {}
+            g = torch.sigmoid(self.gate(torch.cat(z, -1))).view(bsz, k, -1)
+            lg = self.head((g * torch.tanh(torch.stack(z, 1))).sum(1))
+            return F.log_softmax(lg, -1), {"gate": g}
+
+    kind = str(payload["kind"])
+    if kind not in FUSION_KINDS:
+        raise RuntimeError(f"Arsitektur fusi tidak dikenal di checkpoint: {kind}")
+    return Fusion(kind, list(payload["mods"]), dict(payload["dims"]), dict(payload["hp"]))
 
 
 class EmotionPredictor:
-    """Muat checkpoint fusi sekali, lalu prediksi per potongan klip."""
+    """Muat checkpoint fusi dan encoder beku sekali, lalu prediksi per potongan klip."""
 
     def __init__(self) -> None:
+        self._load_lock = threading.Lock()
         self._state: dict[str, Any] | None = None
         self._error: str | None = None
 
     def _load(self) -> dict[str, Any]:
         if self._state is not None:
             return self._state
-        if self._error:
-            raise RuntimeError(self._error)
-        status = checkpoint_status()
-        if not status["ready"]:
-            self._error = status["reason"]
-            raise RuntimeError(self._error)
+        with self._load_lock:
+            if self._state is not None:
+                return self._state
+            if self._error:
+                raise RuntimeError(self._error)
+            status = checkpoint_status()
+            if not status["ready"]:
+                self._error = status["reason"]
+                raise RuntimeError(self._error)
 
-        import torch
-        from models import build_fusion_model
+            import open_clip
+            import torch
+            from transformers import AutoModel, AutoTokenizer
 
-        path = CHECKPOINT_DIR / status["checkpoint"]
-        payload = torch.load(path, map_location="cpu", weights_only=False)
-        arch = payload["arch"]
-        if arch not in FUSION_ARCHS:
-            raise RuntimeError(f"Arsitektur fusi tidak dikenal di checkpoint: {arch}")
-        params = payload.get("params", {})
-        model = build_fusion_model(
-            arch,
-            payload["in_dims"],
-            len(payload["classes"]),
-            proj_dim=int(params.get("proj_dim", 256)),
-            num_layers=int(params.get("num_layers", 1)),
-            num_heads=int(params.get("num_heads", 4)),
-            dropout=0.0,
-            modality_dropout=0.0,
-        )
-        model.load_state_dict(payload["state_dict"])
-        model.eval()
+            path = Path(status["path"])
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+            if "kind" not in payload:
+                raise RuntimeError(f"Format checkpoint tidak kompatibel (butuh field 'kind'): {path.name}")
 
-        from backbones import MODEL_SPECS, UnimodalBackboneWrapper
+            classes = list(payload["classes"])
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            use_bf16 = device.type == "cuda" and bool(torch.cuda.is_bf16_supported())
 
-        wrappers = {
-            mod: UnimodalBackboneWrapper(MODEL_SPECS[key], len(payload["classes"]), for_finetune=False).eval()
-            for mod, key in BACKBONES.items()
-            if mod in payload["in_dims"]
-        }
-        self._state = {"model": model, "wrappers": wrappers, "payload": payload, "torch": torch}
-        return self._state
+            model = _build_fusion_network(payload, len(classes))
+            model.load_state_dict(payload["state_dict"], strict=True)
+            model.to(device).eval()
+
+            enc_specs = dict(payload["encoders"])
+            mods = list(payload["mods"])
+            encoders: dict[str, Any] = {}
+            tokenizers: dict[str, Any] = {}
+            for m in mods:
+                spec = enc_specs[m]
+                if spec["kind"] == "openclip":
+                    clip_model = open_clip.create_model(spec["name"], pretrained=spec.get("pretrained") or "openai")
+                    encoders[m] = clip_model.visual.to(device).eval()
+                elif spec["kind"] == "hf_audio":
+                    encoders[m] = AutoModel.from_pretrained(spec["name"]).to(device).eval()
+                elif spec["kind"] == "hf_text":
+                    tokenizers[m] = AutoTokenizer.from_pretrained(spec["name"])
+                    encoders[m] = AutoModel.from_pretrained(spec["name"]).to(device).eval()
+                else:
+                    raise RuntimeError(f"Tipe encoder tidak dikenal: {spec['kind']}")
+
+            mu = {m: payload["mu"][m].float().to(device) for m in mods}
+            sd = {m: payload["sd"][m].float().clamp_min(1e-5).to(device) for m in mods}
+            clip_mean = torch.tensor(_CLIP_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+            clip_std = torch.tensor(_CLIP_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+
+            self._state = {
+                "model": model,
+                "encoders": encoders,
+                "tokenizers": tokenizers,
+                "payload": payload,
+                "mu": mu,
+                "sd": sd,
+                "clip_mean": clip_mean,
+                "clip_std": clip_std,
+                "device": device,
+                "use_bf16": use_bf16,
+                "torch": torch,
+            }
+            return self._state
+
+    def _encode_visual(self, state: dict[str, Any], frames: list[Path], n_frames: int) -> Any:
+        from PIL import Image
+
+        torch = state["torch"]
+        device = state["device"]
+        indices = np.linspace(0, len(frames) - 1, n_frames).round().astype(int)
+        arrays: list[np.ndarray] = []
+        for idx in indices:
+            with Image.open(frames[int(idx)]) as im:
+                rgb = im.convert("RGB")
+                if rgb.size != (FACE_SIZE, FACE_SIZE):
+                    rgb = rgb.resize((FACE_SIZE, FACE_SIZE), Image.Resampling.BICUBIC)
+                arrays.append(np.asarray(rgb, dtype=np.uint8).transpose(2, 0, 1))
+        arr_u8 = np.stack(arrays)  # [T, 3, 224, 224]
+        x = torch.from_numpy(np.ascontiguousarray(arr_u8)).to(device).float().div_(255.0)
+        x = (x - state["clip_mean"]) / state["clip_std"]
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=state["use_bf16"]):
+            feats = state["encoders"]["V"](x)
+        feats = feats.float().view(1, n_frames, -1)
+        return (feats - state["mu"]["V"].view(1, 1, -1)) / state["sd"]["V"].view(1, 1, -1)
+
+    def _encode_audio(self, state: dict[str, Any], audio_path: Path, sr_target: int, max_sec: float) -> Any | None:
+        import soundfile as sf
+        import torchaudio
+
+        torch = state["torch"]
+        device = state["device"]
+        wav, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+        wav = wav.mean(axis=1)
+        if len(wav) == 0:
+            return None
+        if int(sr) != int(sr_target):
+            wav = torchaudio.functional.resample(torch.from_numpy(wav), int(sr), int(sr_target)).numpy()
+        mx = int(float(max_sec) * int(sr_target))
+        if mx > 0 and len(wav) > mx:
+            s0 = (len(wav) - mx) // 2
+            wav = wav[s0:s0 + mx]
+        orig_len = len(wav)
+        if orig_len < 400:
+            wav = np.pad(wav, (0, 400 - orig_len))
+        wav = (wav - wav.mean()) / (wav.std() + 1e-7)
+
+        x = torch.from_numpy(wav.astype(np.float32)).unsqueeze(0).to(device)
+        lens = torch.tensor([orig_len], dtype=torch.long, device=device)
+        enc = state["encoders"]["A"]
+        tm = x.shape[1]
+        use_mask = getattr(enc.config, "feat_extract_norm", "group") == "layer"
+        att = (torch.arange(tm, device=device)[None] < lens[:, None]).long() if use_mask else None
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=state["use_bf16"]):
+            h = enc(x, attention_mask=att).last_hidden_state
+        try:
+            ol = enc._get_feat_extract_output_lengths(lens)
+        except Exception:  # noqa: BLE001
+            ol = (lens.float() / max(1, tm) * h.shape[1]).round().long()
+        ol = ol.clamp(1, h.shape[1])
+        mask = (torch.arange(h.shape[1], device=device)[None] < ol[:, None]).float().unsqueeze(-1)
+        h = h.float()
+        mean = (h * mask).sum(1) / mask.sum(1)
+        var = (((h - mean[:, None]) ** 2) * mask).sum(1) / mask.sum(1)
+        feats = torch.cat([mean, var.clamp_min(1e-6).sqrt()], dim=1)
+        return (feats - state["mu"]["A"].view(1, -1)) / state["sd"]["A"].view(1, -1)
+
+    def _encode_text(self, state: dict[str, Any], text: str, max_len: int) -> Any:
+        torch = state["torch"]
+        device = state["device"]
+        tok = state["tokenizers"]["T"]
+        enc = tok([text], padding=True, truncation=True, max_length=int(max_len), return_tensors="pt")
+        ids = enc["input_ids"].to(device)
+        att = enc["attention_mask"].to(device)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=state["use_bf16"]):
+            h = state["encoders"]["T"](input_ids=ids, attention_mask=att).last_hidden_state
+        h = h.float()
+        mask = att.unsqueeze(-1).float()
+        feats = (h * mask).sum(1) / mask.sum(1).clamp_min(1.0)
+        return (feats - state["mu"]["T"].view(1, -1)) / state["sd"]["T"].view(1, -1)
 
     def predict(
         self,
@@ -330,61 +562,99 @@ class EmotionPredictor:
         text: str,
         enabled: dict[str, bool],
     ) -> dict[str, Any]:
-        """Kembalikan probabilitas enam kelas + bobot kontribusi per modalitas."""
+        """Kembalikan probabilitas enam kelas + kontribusi per modalitas."""
         state = self._load()
         torch = state["torch"]
         payload = state["payload"]
-        wrappers = state["wrappers"]
         classes = list(payload["classes"])
+        mods = list(payload["mods"])
+        dims = dict(payload["dims"])
+        device = state["device"]
+        n_frames = int(payload.get("n_frames", MAX_CLIP_FRAMES))
+        audio_cfg = payload.get("audio") or {}
+        sr_target = int(audio_cfg.get("sr", 16000))
+        max_sec = float(audio_cfg.get("max_sec", 10.0))
+        text_max_len = int(payload.get("text_max_len", 128))
 
         inputs: dict[str, Any] = {}
-        with torch.no_grad():
-            if enabled.get("text") and text.strip() and "text" in wrappers:
-                seq, mask = wrappers["text"].encode_sequence({"text": [text.strip()]}, torch.device("cpu"))
-                inputs["text"] = (seq.float(), mask)
-            if enabled.get("audio") and audio_path and "audio" in wrappers:
-                import torchaudio
+        active_mods: list[str] = []
+        with torch.inference_mode():
+            if "V" in mods:
+                if enabled.get("visual") and frames:
+                    inputs["V"] = self._encode_visual(state, frames, n_frames)
+                    active_mods.append("V")
+                else:
+                    inputs["V"] = torch.zeros((1, n_frames, int(dims["V"])), dtype=torch.float32, device=device)
 
-                wav, sr = torchaudio.load(str(audio_path))
-                if wav.shape[0] > 1:
-                    wav = wav.mean(dim=0, keepdim=True)
-                if sr != 16000:
-                    wav = torchaudio.functional.resample(wav, sr, 16000)
-                seq, _ = wrappers["audio"].encode_sequence({"audio": wav.unsqueeze(0)}, torch.device("cpu"))
-                inputs["audio"] = (seq.float(), None)
-            if enabled.get("visual") and frames and "visual" in wrappers:
-                from PIL import Image
+            if "A" in mods:
+                if enabled.get("audio") and audio_path and audio_path.is_file():
+                    aud_feat = self._encode_audio(state, audio_path, sr_target, max_sec)
+                    if aud_feat is not None:
+                        inputs["A"] = aud_feat
+                        active_mods.append("A")
+                if "A" not in inputs:
+                    inputs["A"] = torch.zeros((1, int(dims["A"])), dtype=torch.float32, device=device)
 
-                arr = np.stack([np.asarray(Image.open(p).convert("RGB")) for p in frames])
-                video = torch.as_tensor(arr).permute(0, 3, 1, 2).unsqueeze(0)  # [1, T, C, H, W]
-                seq, _ = wrappers["visual"].encode_sequence({"video": video}, torch.device("cpu"))
-                inputs["visual"] = (seq.float(), None)
+            if "T" in mods:
+                clean_text = (text or "").strip()
+                if enabled.get("text") and clean_text:
+                    inputs["T"] = self._encode_text(state, clean_text, text_max_len)
+                    active_mods.append("T")
+                else:
+                    inputs["T"] = torch.zeros((1, int(dims["T"])), dtype=torch.float32, device=device)
 
-        if not inputs:
-            raise RuntimeError("Tidak ada modalitas yang aktif atau berhasil diekstrak.")
+            if not active_mods:
+                raise RuntimeError("Tidak ada modalitas yang aktif atau berhasil diekstrak.")
 
-        seq_inputs = {m: v[0] for m, v in inputs.items()}
-        masks = {m: v[1] for m, v in inputs.items() if v[1] is not None}
-        with torch.no_grad():
-            logits, details = state["model"](seq_inputs, masks, return_details=True)
-        probs = torch.softmax(logits, dim=-1).squeeze(0).numpy().tolist()
+            logp, details = state["model"].forward_with_details(inputs)
+            probs = logp.exp().squeeze(0).detach().cpu().numpy().tolist()
+
+            weights: dict[str, float] = {}
+            per_modality_probs: dict[str, list[float]] = {}
+            if "weights" in details:
+                raw_w = {m: float(details["weights"][m].item()) for m in active_mods if m in details["weights"]}
+                total_w = sum(raw_w.values())
+                if total_w > 0:
+                    weights = {_MOD_TO_WEB[m]: v / total_w for m, v in raw_w.items()}
+            elif "gate" in details:
+                gate = details["gate"]  # [1, k, d]
+                raw_w = {m: float(gate[0, mods.index(m)].mean().item()) for m in active_mods}
+                total_w = sum(raw_w.values())
+                if total_w > 0:
+                    weights = {_MOD_TO_WEB[m]: v / total_w for m, v in raw_w.items()}
+
+            if "per_mod_logits" in details:
+                for m in active_mods:
+                    lg = details["per_mod_logits"][m]
+                    per_modality_probs[_MOD_TO_WEB[m]] = torch.softmax(lg, -1).squeeze(0).detach().cpu().numpy().tolist()
+            elif active_mods:
+                # Evaluasi satu modalitas aktif per baris dengan modalitas lain nol (rata-rata train).
+                bsz = len(active_mods)
+                batch_only = {}
+                for m in mods:
+                    zeros = torch.zeros((bsz, *inputs[m].shape[1:]), dtype=torch.float32, device=device)
+                    for row_idx, active_m in enumerate(active_mods):
+                        if m == active_m:
+                            zeros[row_idx] = inputs[m][0]
+                    batch_only[m] = zeros
+                only_logp, _ = state["model"].forward_with_details(batch_only)
+                only_probs = only_logp.exp().detach().cpu().numpy()
+                for row_idx, active_m in enumerate(active_mods):
+                    per_modality_probs[_MOD_TO_WEB[active_m]] = only_probs[row_idx].tolist()
+
         best = int(np.argmax(probs))
-
         result: dict[str, Any] = {
             "status": "ok",
             "classes": classes,
             "probs": probs,
             "prediction": classes[best],
-            "confidence": probs[best],
-            "modalities": sorted(inputs),
+            "confidence": float(probs[best]),
+            "modalities": sorted(_MOD_TO_WEB[m] for m in active_mods),
         }
-        if details.get("weights"):
-            result["weights"] = {m: float(w.reshape(-1)[0]) for m, w in details["weights"].items()}
-        if details.get("per_modality_logits"):
-            result["per_modality_probs"] = {
-                m: torch.softmax(lg, dim=-1).squeeze(0).numpy().tolist()
-                for m, lg in details["per_modality_logits"].items()
-            }
+        if weights:
+            result["weights"] = weights
+        if per_modality_probs:
+            result["per_modality_probs"] = per_modality_probs
         return result
 
     @staticmethod
