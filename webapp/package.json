@@ -4,12 +4,14 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
+    "setup": "uv sync && npm ci",
+    "setup:cuda": "uv sync && uv pip install --index-url https://download.pytorch.org/whl/cu126 torch torchaudio torchvision && npm ci",
     "dev": "concurrently -k -n api,web -c blue,magenta \"npm:dev:api\" \"npm:dev:web\"",
-    "dev:api": "uv run --no-sync --project ../dataset-maker python server.py",
+    "dev:api": "uv run --no-sync python server.py",
     "dev:web": "vite",
     "build": "vite build",
-    "start": "npm run build && uv run --no-sync --project ../dataset-maker python server.py",
-    "test": "uv run --no-sync --project ../dataset-maker python -m pytest tests -q"
+    "start": "npm run build && uv run --no-sync python server.py",
+    "test": "uv run --no-sync python -m pytest tests -q"
   },
   "devDependencies": {
     "concurrently": "^9.2.1",

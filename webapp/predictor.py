@@ -283,14 +283,23 @@ def _resolve_checkpoint_path() -> tuple[Path | None, int]:
     return checkpoints[-1], len(checkpoints)
 
 
+DRIVE_MODELS_URL = "https://drive.google.com/drive/folders/1lHFmVlGACkXi_0TucMhSzXgI3kiMC0GX"
+
+
 def checkpoint_status() -> dict[str, Any]:
     """Cek ketersediaan bobot dan dependency inferensi."""
     override = os.environ.get("FUSION_CHECKPOINT", "").strip()
     if not override and not CHECKPOINT_DIR.is_dir():
-        return {"ready": False, "reason": f"Folder checkpoint belum ada: {CHECKPOINT_DIR.relative_to(TRAINING_ROOT.parent)}"}
+        return {
+            "ready": False,
+            "reason": f"Folder checkpoint belum ada: {CHECKPOINT_DIR.relative_to(TRAINING_ROOT.parent)}. Unduh FUS_F5_gated.pt & BEST_FUSION.json dari {DRIVE_MODELS_URL}",
+        }
     chosen, count = _resolve_checkpoint_path()
     if chosen is None:
-        return {"ready": False, "reason": "Belum ada checkpoint fusi di training/runs/checkpoints/. Letakkan FUS_F5_gated.pt dulu."}
+        return {
+            "ready": False,
+            "reason": f"Belum ada checkpoint fusi di training/runs/checkpoints/. Unduh FUS_F5_gated.pt & BEST_FUSION.json dari {DRIVE_MODELS_URL}",
+        }
     try:
         import torch  # noqa: F401
     except Exception as exc:  # noqa: BLE001 - alasan ditampilkan ke pengguna

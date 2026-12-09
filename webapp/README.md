@@ -2,24 +2,41 @@
 
 UI desktop bergaya monitor studio untuk alur rekam → transkrip realtime → auto-clipping → prediksi emosi multimodal.
 
-- **Frontend:** Vite + JavaScript/CSS biasa (tanpa framework), `npm` sebagai pintu masuk.
-- **Backend:** Starlette + uvicorn (sudah ada di venv `dataset-maker`), `uv` mengunci versi Python.
+- **Frontend:** Vite + JavaScript/CSS biasa (hasil build di `webapp/static/` ikut tersimpan di repo).
+- **Backend:** Starlette + uvicorn, dikelola mandiri lewat `webapp/pyproject.toml` dan `webapp/uv.lock`.
 
 ## Setup
 
-Butuh Node ≥ 20 dan `uv`.
+Butuh `uv` dan `ffmpeg` di `PATH` (Node ≥ 20 hanya wajib bila ingin membuild ulang atau mengubah UI).
+
+1. Unduh bobot fusi (`FUS_F5_gated.pt` dan `BEST_FUSION.json`) dari Google Drive:
+   <https://drive.google.com/drive/folders/1lHFmVlGACkXi_0TucMhSzXgI3kiMC0GX>
+   lalu simpan di `training/runs/checkpoints/`.
+2. Pasang dependency Python:
 
 ```bash
 cd webapp
-npm ci
+uv sync
 ```
 
-`npm ci` memakai `package-lock.json`, jadi versi paket frontend identik di setiap mesin.
-Dependency Python tetap dari `dataset-maker/uv.lock` lewat `uv run`, tidak perlu `pip install`.
+Untuk mesin Windows dengan GPU NVIDIA CUDA 12.6, ganti PyTorch CPU bawaan dengan build CUDA:
+
+```bash
+uv pip install --index-url https://download.pytorch.org/whl/cu126 torch torchaudio torchvision
+```
+
+Jika ingin membuild/mengembangkan frontend juga, jalankan `npm run setup` (atau `npm run setup:cuda` di Windows NVIDIA).
 
 ## Menjalankan
 
-Mode produksi (build lalu satu server di <http://127.0.0.1:8765>):
+Langsung jalankan backend (memakai `webapp/static/` bawaan, buka <http://127.0.0.1:8765>):
+
+```bash
+cd webapp
+uv run --no-sync python server.py
+```
+
+Atau via `npm` (build ulang lalu jalankan server):
 
 ```bash
 npm start
@@ -33,10 +50,12 @@ npm run dev
 
 | Script | Fungsi |
 |---|---|
+| `npm run setup` | `uv sync && npm ci` |
+| `npm run setup:cuda` | `uv sync`, timpa PyTorch dengan `cu126`, lalu `npm ci` |
 | `npm start` | `vite build` lalu jalankan server Python di :8765 |
 | `npm run dev` | Vite :5173 (proxy `/api` + `/sessions`) + server Python :8765 |
 | `npm run build` | Build UI ke `webapp/static/` (dilayani server) |
-| `npm test` | Tes ffmpeg (potong audio + ekstraksi frame) |
+| `npm test` | Jalankan seluruh pytest webapp |
 
 Browser hanya mengizinkan kamera/mikrofon pada `http://127.0.0.1`, `http://localhost`,
 atau `https` — bukan `file://`.
@@ -64,22 +83,27 @@ bukan angka palsu.
 Checkpoint `FUS_F5_gated.pt` (`kind: F5_gated`) memakai 3 encoder beku:
 `V1_clip` (`openclip` `ViT-B-16` / `openai`, 16 frame wajah `224x224`),
 `A1_wavlm` (`microsoft/wavlm-base-plus`), dan `T3_bert6l` (`google/bert_uncased_L-6_H-768_A-12`).
-Script `npm start` / `npm test` memakai `uv run --no-sync` agar paket tambahan di `.venv`
-(seperti `torch` CUDA dan `onnxruntime-gpu`) tidak tertimpa saat server dijalankan.
+Unduh `FUS_F5_gated.pt` & `BEST_FUSION.json` dari <https://drive.google.com/drive/folders/1lHFmVlGACkXi_0TucMhSzXgI3kiMC0GX>.
+Script `npm start` / `npm test` memakai `uv run --no-sync` agar overlay wheel CUDA (`cu126`) di `.venv`
+tidak tertimpa kembali saat server dijalankan.
 
 ## Struktur
 
 ```
 webapp/
+├── pyproject.toml      # dependency Python standalone webapp
+├── uv.lock             # lockfile uv lintas platform
 ├── index.html          # entry Vite
 ├── src/main.js         # logika monitor, streaming chunk, linimasa, waveform WAV, & prediksi
 ├── src/styles.css      # tema graphite studio & palet 6 kelas emosi
+├── static/             # hasil build UI siap saji
 ├── vite.config.mjs     # base /static, proxy dev
 ├── package.json        # npm scripts + devDependencies
 ├── server.py           # API + penyaji hasil build
 ├── predictor.py        # ffmpeg + muat checkpoint fusi
 └── tests/
     ├── test_media.py
+    ├── test_predictor.py
     └── test_realtime_asr.py
 ```
 

@@ -1,7 +1,7 @@
 """Server UI live capture Emotion Lens (Starlette + faster-whisper + ffmpeg).
 
 Jalankan:
-    uv run --project dataset-maker python webapp/server.py
+    cd webapp && uv run --no-sync python server.py
 lalu buka http://127.0.0.1:8765
 
 Mendukung:
